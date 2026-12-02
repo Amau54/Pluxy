@@ -2,8 +2,10 @@ package com.pluxy.onde
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.SystemClock
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -31,17 +33,28 @@ internal class PcDiscovery(context: Context) {
         }
 
         DatagramSocket().use { socket ->
-            network.bindSocket(socket)
+            network.tryBind(socket)
             socket.broadcast = true
-            val targets = links.map { link ->
+            val directedBroadcasts = links.map { link ->
                 val bytes = link.address.address
                 for (i in bytes.indices) {
                     val fixedBits = (link.prefixLength - i * 8).coerceIn(0, 8)
                     bytes[i] = (bytes[i].toInt() or (255 ushr fixedBits)).toByte()
                 }
                 InetAddress.getByAddress(bytes)
-            }.distinct()
-            for (target in targets) socket.send("ONDE_DISCOVER_1\t$nonce", target)
+            }
+            val targets = (directedBroadcasts + InetAddress.getByName("255.255.255.255")).distinct()
+            val request = "ONDE_DISCOVER_1\t$nonce"
+            var sent = false
+            for (target in targets) {
+                try {
+                    socket.send(request, target)
+                    sent = true
+                } catch (_: IOException) {
+                    // The other broadcast address can still be reachable.
+                }
+            }
+            if (!sent) return emptyList()
             val deadline = SystemClock.elapsedRealtime() + 850
             while (true) {
                 val packet = socket.receiveUntil(deadline) ?: break
@@ -62,7 +75,7 @@ internal class PcDiscovery(context: Context) {
         DatagramSocket(InetSocketAddress(local, 0)).use { socket ->
             connections.allNetworks.firstOrNull { network ->
                 connections.getLinkProperties(network)?.linkAddresses?.any { it.address == local } == true
-            }?.bindSocket(socket)
+            }?.tryBind(socket)
             socket.connect(player.address, PORT)
             socket.send("ONDE_OFFER_1\t$nonce\t${player.token}\t$url", player.address)
             val deadline = SystemClock.elapsedRealtime() + 1500
@@ -73,6 +86,14 @@ internal class PcDiscovery(context: Context) {
                     "ONDE_ACK_1\t$nonce\tbusy" -> return "Une demande est déjà ouverte sur ${player.name}"
                 }
             }
+        }
+    }
+
+    private fun Network.tryBind(socket: DatagramSocket) {
+        try {
+            bindSocket(socket)
+        } catch (_: IOException) {
+            // Android can deny explicit network selection while allowing LAN traffic on the default route.
         }
     }
 
