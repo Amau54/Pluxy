@@ -1,3 +1,10 @@
+## Android 1.7.61 · Windows 1.8.41
+
+- Les titres Blu-ray affichent le nom, la jaquette et le type de menu lorsque le disque les fournit.
+- Sur Windows, Pluxy ouvre le menu original des ISO Blu-ray compatibles hébergés sur le même PC. Les autres ISO conservent leur parcours de lecture habituel.
+- Sur Android TV, **Menu original du disque** permet de piloter le menu avec la télécommande. Le rendu du menu est assuré par le serveur Windows 1.8.41.
+- Pluxy pour Windows accepte les demandes d’écoute de Pluxy Onde sur le réseau local, en mode Lecteur ou Serveur.
+
 ## Android 1.7.58
 
 - Correction des plantages liés aux dégradés sur les téléviseurs Android 8, vérifiée sur Philips 55OLED803.
