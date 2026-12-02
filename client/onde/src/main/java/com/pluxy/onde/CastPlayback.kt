@@ -14,6 +14,7 @@ import kotlin.math.roundToInt
 /** Monitors the receiver independently from the Android capture service. */
 internal class CastPlayback(private val savedDelay: (String) -> Int) {
     private var session: CastSession? = null
+    private var sender: StreamingSender? = null
     private var attempt = 0
     private var startedAt = 0L
     private var failed = false
@@ -39,10 +40,15 @@ internal class CastPlayback(private val savedDelay: (String) -> Int) {
     fun setDelay(url: String, segments: Int) {
         if (segments == delaySegments) return
         delaySegments = segments
-        retry(url)
+        val streaming = sender
+        if (streaming == null) retry(url)
+        else streaming.delayMs = StreamingSender.MIN_DELAY_MS + segments * StreamingSender.STEP_MS
     }
 
     private fun useSession(current: CastSession?) {
+        sender?.close()
+        sender = null
+        BroadcastService.calibrationStream()?.streamingSender = null
         session = current
         volumeRequest = null
         volumeFailed = false
@@ -88,6 +94,18 @@ internal class CastPlayback(private val savedDelay: (String) -> Int) {
     }
 
     fun update(current: CastSession?, url: String): String {
+        if (current != null && current.applicationMetadata?.applicationId == STREAMING_RECEIVER) {
+            if (session !== current || sender == null) {
+                useSession(current)
+                val next = StreamingSender(current)
+                delaySegments = current.castDevice?.deviceId?.let { savedDelay("streaming:$it") } ?: 0
+                next.delayMs = StreamingSender.MIN_DELAY_MS + delaySegments * StreamingSender.STEP_MS
+                sender = next
+                runCatching { next.start() }.onFailure { android.util.Log.e("OndeStreaming", "Cast channel", it) }
+                BroadcastService.calibrationStream()?.streamingSender = next
+            }
+            return sender!!.status
+        }
         val remote = current?.remoteMediaClient
         if (current == null || remote == null) {
             if (session != null) useSession(null)

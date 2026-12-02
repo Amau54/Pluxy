@@ -26,6 +26,7 @@ class BroadcastService : Service() {
         const val TOGGLE_LOCAL_AUDIO = "com.pluxy.onde.TOGGLE_LOCAL_AUDIO"
         const val SET_CAST_DELAY = "com.pluxy.onde.SET_CAST_DELAY"
         const val CAST_DELAY_SEGMENTS = "castDelaySegments"
+        internal val castDelayStepMs: Int get() = if (calibrationStream()?.streamingSender != null) StreamingSender.STEP_MS else 1024
         internal var castDelaySegments = 0
             private set
         const val SET_MEMBER_VOLUME = "com.pluxy.onde.SET_MEMBER_VOLUME"
@@ -238,7 +239,8 @@ class BroadcastService : Service() {
                 castDelaySegments = intent.getIntExtra(CAST_DELAY_SEGMENTS, 0)
                     .coerceIn(0, LiveStream.MAX_DELAY_SEGMENTS)
                 castContext?.sessionManager?.currentCastSession?.castDevice?.deviceId?.let {
-                    sync.edit().putInt(it, castDelaySegments).apply()
+                    val key = if (stream?.streamingSender != null) "streaming:$it" else it
+                    sync.edit().putInt(key, castDelaySegments).apply()
                 }
                 cast.setDelay(url, castDelaySegments)
             } else if (!active) stopSelf()

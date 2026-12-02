@@ -104,7 +104,9 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray, pr
         }
     }, "Onde HTTP").start()
 
+    @Volatile var streamingSender: StreamingSender? = null
     fun append(payload: ByteArray) {
+        streamingSender?.send(payload)
         val size = payload.size + 7
         // AAC-LC, 48 kHz (index 3), two channels, one raw data block.
         val adts = byteArrayOf(-1, 0xf1.toByte(), 0x4c, (0x80 or (size shr 11)).toByte(),

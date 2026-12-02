@@ -34,7 +34,7 @@ internal class AcousticCalibration(context: Context, private val stream: LiveStr
     companion object {
         // Choose among the actual Cast buffer settings. For each one, bring
         // adjustable receivers to the earliest common reachable arrival time.
-        fun compare(readings: List<Reading>): List<Reading> {
+        fun compare(readings: List<Reading>, castStepMs: Int = 1024): List<Reading> {
             val valid = readings.filter { it.latency != null }
             if (valid.size < 2) return readings
             val cast = valid.firstOrNull { it.target.kind == Kind.CAST }
@@ -43,7 +43,7 @@ internal class AcousticCalibration(context: Context, private val stream: LiveStr
             var bestSpread = Int.MAX_VALUE
             var bestTime = Int.MAX_VALUE
             for (segments in candidates) {
-                val castDelay = segments * 1024
+                val castDelay = segments * castStepMs
                 fun baseline(r: Reading) = requireNotNull(r.latency) - r.target.delayMs
                 val time = valid.maxOf { baseline(it) + if (it.target.kind == Kind.CAST) castDelay else 0 }
                 val arrivals = mutableListOf<Int>()
@@ -54,7 +54,7 @@ internal class AcousticCalibration(context: Context, private val stream: LiveStr
                         Kind.BLUETOOTH -> 0
                         Kind.PC -> ((time - baseline(r)) / 25.0).roundToInt().coerceIn(0, 2400) * 25
                     }
-                    val change = abs(desired - r.target.delayMs) > 25
+                    val change = abs(desired - r.target.delayMs) >= 25
                     arrivals.add(if (change) baseline(r) + desired else r.latency)
                     r.copy(correction = desired.takeIf { change })
                 }

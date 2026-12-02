@@ -809,7 +809,7 @@ class Studio : AppCompatActivity() {
         val castId = selectedCast()?.id
         val targets = buildList {
             if (BroadcastService.casting.startsWith("Lecture sur ")) selectedCast()?.let {
-                add(AcousticCalibration.Target(it.name, AcousticCalibration.Kind.CAST, delayMs = BroadcastService.castDelaySegments * 1024))
+                add(AcousticCalibration.Target(it.name, AcousticCalibration.Kind.CAST, delayMs = BroadcastService.castDelaySegments * BroadcastService.castDelayStepMs))
             }
             if (!BroadcastService.localAudioMuted) audio.bluetoothMediaOutputs().firstOrNull()?.let {
                 add(AcousticCalibration.Target(it.productName.toString(), AcousticCalibration.Kind.BLUETOOTH, device = it))
@@ -887,7 +887,7 @@ class Studio : AppCompatActivity() {
                         val measured = subset.map { original ->
                             when (original.kind) {
                                 AcousticCalibration.Kind.PC -> original.copy(delayMs = outputLevels.delay(requireNotNull(original.id)) ?: 0)
-                                AcousticCalibration.Kind.CAST -> original.copy(delayMs = BroadcastService.castDelaySegments * 1024)
+                                AcousticCalibration.Kind.CAST -> original.copy(delayMs = BroadcastService.castDelaySegments * BroadcastService.castDelayStepMs)
                                 else -> original
                             }
                         }
@@ -943,7 +943,7 @@ class Studio : AppCompatActivity() {
                             ensureRoutes()
                             val current = chosen.map { readings.getValue(it) }
                             if (current.any { it.latency == null }) break
-                            val changes = AcousticCalibration.compare(current).filter { it.correction != null }
+                            val changes = AcousticCalibration.compare(current, BroadcastService.castDelayStepMs).filter { it.correction != null }
                             if (changes.isEmpty()) break
                             for (r in changes) {
                                 val delayMs = requireNotNull(r.correction)
@@ -951,7 +951,7 @@ class Studio : AppCompatActivity() {
                                     AcousticCalibration.Kind.PC -> outputLevels.setDelay(requireNotNull(r.target.id), delayMs)
                                     AcousticCalibration.Kind.CAST -> startService(Intent(this@Studio, BroadcastService::class.java)
                                         .setAction(BroadcastService.SET_CAST_DELAY)
-                                        .putExtra(BroadcastService.CAST_DELAY_SEGMENTS, delayMs / 1024))
+                                        .putExtra(BroadcastService.CAST_DELAY_SEGMENTS, delayMs / BroadcastService.castDelayStepMs))
                                     else -> Unit
                                 }
                             }
@@ -960,7 +960,7 @@ class Studio : AppCompatActivity() {
                             val cast = changes.firstOrNull { it.target.kind == AcousticCalibration.Kind.CAST }
                             if (cast != null) {
                                 check(kotlinx.coroutines.withTimeoutOrNull(45000) {
-                                    while (BroadcastService.castDelaySegments * 1024 != cast.correction ||
+                                    while (BroadcastService.castDelaySegments * BroadcastService.castDelayStepMs != cast.correction ||
                                         !BroadcastService.casting.startsWith("Lecture sur ")) delay(300)
                                     true
                                 } == true) { "Le Cast n’a pas repris la lecture." }
@@ -1019,7 +1019,7 @@ class Studio : AppCompatActivity() {
             styleSlider()
         }
         fun updateCaption(value: Int) {
-            caption.text = "Retard Cast · + " + String.format(Locale.FRANCE, "%.1f s", value * 1.024)
+            caption.text = "Retard Cast · + " + "${value * BroadcastService.castDelayStepMs} ms"
         }
         updateCaption(slider.progress)
         slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
