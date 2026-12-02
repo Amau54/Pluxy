@@ -235,7 +235,7 @@ class Studio : AppCompatActivity() {
             imageTintList = ColorStateList.valueOf(accent)
             scaleType = ImageView.ScaleType.CENTER
         }
-        localOutputLabel = destination("Casque et Bluetooth", bluetoothIcon, ::showLocalOutput)
+        localOutputLabel = destination("Casque et Bluetooth", bluetoothIcon, bluetoothInfo = true, click = ::showLocalOutput)
     }
 
     private fun searchPcs(after: (() -> Unit)? = null) {
@@ -482,7 +482,10 @@ class Studio : AppCompatActivity() {
                     btButton.text = if (useBluetooth) routeName else "Choisir un Bluetooth"
                 }.show()
         }
-        panel.addView(btButton, -1, -2)
+        val btRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        btRow.addView(btButton, LinearLayout.LayoutParams(0, -2, 1f))
+        btRow.addView(bluetoothInfoButton(), dp(48), dp(48))
+        panel.addView(btRow, -1, -2)
         val dialog = AlertDialog.Builder(this).setTitle(if (previous == null) "Nouveau favori" else "Modifier le favori")
             .setView(ScrollView(this).apply { addView(panel) })
             .setNegativeButton("Annuler", null)
@@ -1121,7 +1124,17 @@ class Studio : AppCompatActivity() {
         }
     }
 
-    private fun destination(title: String, icon: View, click: () -> Unit): TextView {
+    private fun bluetoothInfoButton() = compactButton("ⓘ") {
+        message("Synchronisation Bluetooth",
+            "Vous pouvez écouter sur le Bluetooth, le Cast et le PC ensemble. Une synchronisation précise est peu probable : Android envoie directement le son des autres applis en Bluetooth. Pluxy peut ajuster le Cast et le PC.")
+    }.apply {
+        contentDescription = "Informations sur la synchronisation Bluetooth"
+        setPadding(0, 0, 0, 0)
+        background = pressable(panel, 24, panel)
+        setTextColor(muted)
+    }
+
+    private fun destination(title: String, icon: View, bluetoothInfo: Boolean = false, click: () -> Unit): TextView {
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL; background = shape(panel, 16)
             setPadding(dp(12), dp(14), dp(15), dp(14)); isFocusable = true
@@ -1138,6 +1151,7 @@ class Studio : AppCompatActivity() {
         gap(labels,4)
         val sub = label("",13,muted)
         labels.addView(sub)
+        if (bluetoothInfo) row.addView(bluetoothInfoButton(), dp(48), dp(48))
         row.addView(label("›",26,muted))
         return sub
     }
