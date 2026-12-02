@@ -108,6 +108,22 @@ class BroadcastService : Service() {
         }
     }
 
+    private val favorites by lazy { Favorites(this) }
+    private var rememberedOutputs: Favorite? = null
+
+    private fun rememberOutputs(source: LiveStream, session: CastSession?) {
+        val castOutput = session?.castDevice?.takeIf { casting.startsWith("Lecture sur ") }
+            ?.let { Destination(it.deviceId, it.friendlyName) }
+        val pcs = source.activePcIds().sorted().map { Destination(it, source.pcNames[it] ?: "PC Wi-Fi") }
+        val bluetooth = bluetoothEnabled
+        if (castOutput == null && pcs.isEmpty() && !bluetooth) return
+        val profile = Favorite("last-connected", "Dernières sorties", pcs, castOutput, bluetooth)
+        if (profile != rememberedOutputs) {
+            favorites.saveLastConnected(profile)
+            rememberedOutputs = profile
+        }
+    }
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() { stopSelf() }
     }
@@ -131,6 +147,7 @@ class BroadcastService : Service() {
                 groupMixer.update(session?.castDevice)
                 castGroup = groupMixer.state
                 refreshCastVolume()
+                rememberOutputs(source, session)
             }
             refreshNotification()
             floatingControls.update(gainPercent) { floatingOutputs(source) }

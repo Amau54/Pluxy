@@ -140,7 +140,9 @@ class Studio : AppCompatActivity() {
         gap(body, 16)
         addSignalCard()
         addFavorites()
-        pendingFavorite = favorites.all().firstOrNull { it.id == savedInstanceState?.getString("pendingFavorite") }
+        val pendingId = savedInstanceState?.getString("pendingFavorite")
+        pendingFavorite = favorites.all().firstOrNull { it.id == pendingId }
+            ?: favorites.lastConnected()?.takeIf { it.id == pendingId }
         awaitingConsent = savedInstanceState?.getBoolean("awaitingConsent") == true
         captureDeadline = savedInstanceState?.getLong("captureDeadline") ?: 0L
         gap(body, 12)
@@ -196,7 +198,10 @@ class Studio : AppCompatActivity() {
             minimumHeight = dp(56)
             setOnClickListener {
                 if (BroadcastService.active) stopService(Intent(this@Studio, BroadcastService::class.java))
-                else if (pendingFavorite == null) startCapture()
+                else if (pendingFavorite == null && !awaitingConsent) {
+                    val previous = favorites.lastConnected()
+                    if (previous == null) startCapture() else playFavorite(previous)
+                }
             }
         }
         body.addView(action, -1, -2)

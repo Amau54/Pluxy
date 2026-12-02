@@ -19,24 +19,35 @@ internal class Favorites(context: Context) {
 
     fun all(): List<Favorite> = runCatching {
         val array = JSONArray(prefs.getString("profiles", "[]"))
-        List(array.length()) { index ->
-            val item = array.getJSONObject(index)
-            val pcs = item.getJSONArray("pcs")
-            Favorite(item.getString("id"), item.getString("name"),
-                List(pcs.length()) { pcs.getJSONObject(it).destination() },
-                item.optJSONObject("cast")?.destination(), item.optBoolean("bluetooth"))
-        }
+        List(array.length()) { index -> array.getJSONObject(index).favorite() }
     }.getOrDefault(emptyList())
 
     fun save(items: List<Favorite>) {
         val array = JSONArray()
-        for (item in items) {
-            val pcs = JSONArray()
-            item.pcs.forEach { pcs.put(it.json()) }
-            array.put(JSONObject().put("id", item.id).put("name", item.name)
-                .put("pcs", pcs).put("cast", item.cast?.json()).put("bluetooth", item.bluetooth))
-        }
+        items.forEach { array.put(it.json()) }
         prefs.edit().putString("profiles", array.toString()).apply()
+    }
+
+    fun lastConnected(): Favorite? = runCatching {
+        prefs.getString("last_connected", null)?.let { JSONObject(it).favorite() }
+    }.getOrNull()
+
+    fun saveLastConnected(profile: Favorite) {
+        prefs.edit().putString("last_connected", profile.json().toString()).apply()
+    }
+
+    private fun JSONObject.favorite(): Favorite {
+        val pcs = getJSONArray("pcs")
+        return Favorite(getString("id"), getString("name"),
+            List(pcs.length()) { pcs.getJSONObject(it).destination() },
+            optJSONObject("cast")?.destination(), optBoolean("bluetooth"))
+    }
+
+    private fun Favorite.json(): JSONObject {
+        val computers = JSONArray()
+        pcs.forEach { computers.put(it.json()) }
+        return JSONObject().put("id", id).put("name", name)
+            .put("pcs", computers).put("cast", cast?.json()).put("bluetooth", bluetooth)
     }
 
     private fun JSONObject.destination() = Destination(getString("id"), getString("name"))
