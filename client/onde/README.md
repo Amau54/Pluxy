@@ -6,9 +6,11 @@ Onde diffuse l’audio autorisé par Android vers Google Cast et les ordinateurs
 
 ## Favoris et synchronisation
 
-Depuis l’accueil, utilisez **+ Favori** pour combiner un ou plusieurs PC, une destination Cast et la sortie Bluetooth active. Un appui sur le favori lance le direct ou réutilise celui en cours et envoie les demandes aux PC sélectionnés. Acceptez la demande sur Windows. Connectez la sortie Bluetooth dans Android pour que le favori l’utilise.
+Depuis l’accueil, utilisez **+ Favori** pour combiner un ou plusieurs PC, une destination Cast et la sortie Bluetooth active. Un appui sur le favori lance le direct ou réutilise celui en cours et envoie les demandes aux PC sélectionnés. À la première demande, cochez **Autoriser ce téléphone pour les prochains directs** dans Pluxy Windows 1.8.42 pour ouvrir le lecteur automatiquement par la suite. Les autorisations se retirent depuis l’icône Pluxy près de l’horloge. Connectez la sortie Bluetooth dans Android pour que le favori l’utilise.
 
-Onde restaure le décalage Cast de chaque récepteur. Le lecteur Wi-Fi conserve son dernier décalage dans le navigateur, pour la même adresse du téléphone. Un décalage négatif s’applique en mode rapide.
+Onde restaure le décalage de chaque récepteur Cast et PC. Le lecteur Wi-Fi propose de −75 ms à +60 s. Une écoute par lien mémorise son réglage dans le navigateur, pour la même adresse du téléphone.
+
+Le volume général agit sur l’ensemble de la diffusion. **Volumes par sortie** permet d’ajuster le PC, le Cast ou le Bluetooth actif depuis le téléphone. Pour un groupe Cast compatible, **Volumes des enceintes** règle aussi chaque membre.
 
 ## Mises à jour
 

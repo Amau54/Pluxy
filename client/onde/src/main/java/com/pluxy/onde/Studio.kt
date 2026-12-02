@@ -52,7 +52,6 @@ class Studio : AppCompatActivity() {
     private lateinit var action: Button
     private lateinit var feedback: TextView
     private lateinit var volumeSlider: SeekBar
-    private lateinit var volumeLabel: TextView
     private lateinit var volumeValue: TextView
     private lateinit var groupButton: Button
     private lateinit var syncButton: Button
@@ -73,6 +72,8 @@ class Studio : AppCompatActivity() {
     private var pcSearchRunning = false
     private var onPcSearchComplete: (() -> Unit)? = null
     private var nextPcSearch = 0L
+    private val outputLevels by lazy { OutputLevels(this) }
+    private lateinit var mixerButton: Button
     private val favorites by lazy { Favorites(this) }
     private lateinit var favoriteRows: LinearLayout
     private var pendingFavorite: Favorite? = null
@@ -527,7 +528,7 @@ class Studio : AppCompatActivity() {
                         currentCoroutineContext().ensureActive()
                         if (stream != BroadcastService.url) return@map "Direct arrêté"
                         val pc = online[target.id] ?: return@map "${target.name} hors ligne"
-                        runCatching { pcDiscovery.offer(pc, stream) }.getOrDefault("${target.name} indisponible")
+                        runCatching { sendPc(pc, stream) }.getOrDefault("${target.name} indisponible")
                     }.distinct()
                 }
             }.toMutableList()
@@ -588,6 +589,11 @@ class Studio : AppCompatActivity() {
         }
     }
 
+    private fun sendPc(pc: PcDiscovery.Player, url: String): String {
+        if (pc.signedOffers) BroadcastService.allowPcVolume(url, pc.id)
+        return pcDiscovery.offer(pc, url)
+    }
+
     private fun offerPc(pc: PcDiscovery.Player) {
         val url = BroadcastService.url
         if (url.isEmpty()) {
@@ -595,7 +601,7 @@ class Studio : AppCompatActivity() {
             return
         }
         pcWorker.execute {
-            val result = runCatching { pcDiscovery.offer(pc, url) }.getOrDefault("Envoi impossible")
+            val result = runCatching { sendPc(pc, url) }.getOrDefault("Envoi impossible")
             handler.post { if (!isDestroyed) Toast.makeText(this, result, Toast.LENGTH_SHORT).show() }
         }
     }
@@ -621,7 +627,7 @@ class Studio : AppCompatActivity() {
             setPadding(dp(16), dp(14), dp(16), dp(6))
         }
         val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        volumeLabel = label("Volume du direct", 19, paper, "sans-serif-medium").apply { isAccessibilityHeading = true }
+        val volumeLabel = label("Volume général", 19, paper, "sans-serif-medium").apply { isAccessibilityHeading = true }
         volumeValue = label("100 %", 14, accent, "monospace")
         header.addView(volumeLabel, LinearLayout.LayoutParams(0, -2, 1f))
         header.addView(volumeValue)
@@ -631,7 +637,7 @@ class Studio : AppCompatActivity() {
             progress = 100
             keyProgressIncrement = 5
             styleSlider()
-            contentDescription = "Volume du direct"
+            contentDescription = "Volume général"
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onStartTrackingTouch(bar: SeekBar) { draggingVolume = true }
                 override fun onStopTrackingTouch(bar: SeekBar) {
@@ -695,7 +701,60 @@ class Studio : AppCompatActivity() {
         card.addView(phoneAudioButton, LinearLayout.LayoutParams(-1, -2).apply {
             bottomMargin = dp(6)
         })
+        mixerButton = compactButton("Volumes par sortie") { showMixer() }
+        card.addView(mixerButton, -1, dp(48))
+        gap(card, 8)
         parent.addView(card, -1, -2)
+    }
+
+    private fun showMixer() {
+        val content = column().apply { setPadding(dp(18), dp(6), dp(18), dp(12)) }
+        fun output(name: String, initial: Int, onVolume: (Int) -> Unit) {
+            val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+            row.addView(label(name, 16, paper, "sans-serif-medium"), LinearLayout.LayoutParams(0, -2, 1f))
+            val value = label("$initial %", 14, accent)
+            row.addView(value)
+            content.addView(row)
+            val bar = SeekBar(this).apply {
+                max = 100
+                progress = initial
+                keyProgressIncrement = 5
+                contentDescription = name
+                styleSlider()
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onStartTrackingTouch(bar: SeekBar) = Unit
+                    override fun onStopTrackingTouch(bar: SeekBar) = Unit
+                    override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                        if (fromUser) {
+                            value.showText("$progress %")
+                            onVolume(progress)
+                        }
+                    }
+                })
+            }
+            content.addView(bar, -1, dp(48))
+            gap(content, 10)
+        }
+        fun serviceVolume(action: String, percent: Int) {
+            if (BroadcastService.active) startService(Intent(this@Studio, BroadcastService::class.java)
+                .setAction(action).putExtra(BroadcastService.VOLUME_PERCENT, percent))
+        }
+        BroadcastService.castVolumePercent?.let { volume ->
+            output(selectedCast()?.name ?: "Google Cast", volume) { serviceVolume(BroadcastService.SET_CAST_VOLUME, it) }
+        }
+        val bluetooth = getSystemService(AudioManager::class.java).bluetoothMediaOutputs()
+        if (bluetooth.isNotEmpty())
+            output(bluetooth.joinToString(" · ") { it.productName.toString() }, outputLevels.get("bluetooth")) {
+                serviceVolume(BroadcastService.SET_BLUETOOTH_VOLUME, it)
+            }
+        for (pc in pcPlayers.filter { it.signedOffers }) {
+            output(pc.name, outputLevels.get(pc.id)) { outputLevels.set(pc.id, it) }
+        }
+        if (content.childCount == 0) content.addView(label("Aucune sortie disponible.", 15, muted))
+        val dialog = AlertDialog.Builder(this).setTitle("Volumes par sortie")
+            .setView(ScrollView(this).apply { addView(content) })
+            .setNegativeButton("Fermer", null).show()
+        dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
     }
 
     private fun showSyncSettings() {
@@ -970,20 +1029,13 @@ class Studio : AppCompatActivity() {
                 connectFavorite(launch, stream)
             } else if (SystemClock.elapsedRealtime() >= captureDeadline) pendingFavorite = null
         }
-        val castVolume = BroadcastService.castVolumePercent
-        val volume = castVolume ?: BroadcastService.gainPercent
+        val volume = BroadcastService.gainPercent
         val group = BroadcastService.castGroup
-        val volumeTitle = when {
-            group != null -> "Volume du groupe"
-            castVolume != null -> "Volume Cast"
-            else -> "Volume du direct"
-        }
         volumeSlider.isEnabled = live
+        mixerButton.visibility = if (live) View.VISIBLE else View.GONE
         syncButton.visibility = if (live) View.VISIBLE else View.GONE
         phoneAudioButton.visibility = if (live) View.VISIBLE else View.GONE
         phoneAudioButton.showText(if (BroadcastService.localAudioMuted) "Rétablir le son du téléphone" else "Couper le son du téléphone")
-        volumeLabel.showText(volumeTitle)
-        if (volumeSlider.contentDescription != volumeTitle) volumeSlider.contentDescription = volumeTitle
         if (!draggingVolume && pendingVolume == null) {
             volumeSlider.progress = volume
             volumeValue.showText("$volume %")

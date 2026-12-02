@@ -15,7 +15,7 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: System.Reflection.AssemblyDescription("Lecteur et serveur multimédia Pluxy")]
 [assembly: System.Reflection.AssemblyCompany("Pluxy")]
 [assembly: System.Reflection.AssemblyProduct("Pluxy")]
-[assembly: System.Reflection.AssemblyVersion("1.8.41.0")]
+[assembly: System.Reflection.AssemblyVersion("1.8.42.0")]
 
 namespace Pluxy {
     internal static class Program {
@@ -143,6 +143,10 @@ namespace Pluxy {
                 trayMenu.Items.AddRange(new ToolStripItem[]{startServer,stopServer,restartServer,new ToolStripSeparator()});
                 trayMenu.Items.Add("Changer de mode",null,(s,e)=>ChooseMode()); trayMenu.Items.Add("Quitter Pluxy",null,(s,e)=>Quit());
                 trayMenu.Items.Insert(trayMenu.Items.Count-1,new ToolStripMenuItem("Mises à jour",null,(s,e)=>ShowUpdater()));
+                trayMenu.Items.Insert(trayMenu.Items.Count-1,new ToolStripMenuItem("Oublier les téléphones Onde",null,(s,e)=> {
+                    if(ondeReceiver!=null) ondeReceiver.ForgetPhones();
+                    tray.ShowBalloonTip(2500,"Pluxy Onde","Autorisations des téléphones effacées.",ToolTipIcon.Info);
+                }));
                 trayMenu.Opening+=(s,e)=>UpdateServerControls();
                 tray.ContextMenuStrip=trayMenu; tray.DoubleClick+=(s,e)=>Restore();
                 serverMonitor.Tick+=async(s,e)=> {

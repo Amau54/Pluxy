@@ -1,3 +1,9 @@
+## Onde 1.18 · Windows 1.8.42
+
+- Lecteur PC intégré avec lecture automatique lorsque le téléphone a été autorisé, et confirmation personnalisée à la première connexion.
+- Volume général dans Onde et réglages par sortie, dont le volume du lecteur PC. Le lecteur PC partage son réglage avec le téléphone.
+- Synchronisation PC jusqu’à +60 secondes et réglage mémorisé par PC et par récepteur Cast.
+
 ## Android 1.7.61 · Windows 1.8.41
 
 - Les titres Blu-ray affichent le nom, la jaquette et le type de menu lorsque le disque les fournit.

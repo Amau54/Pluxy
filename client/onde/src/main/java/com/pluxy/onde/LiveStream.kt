@@ -8,17 +8,24 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 /** A short rolling HLS playlist for Cast and a continuous ADTS stream for browsers. */
-internal class LiveStream(address: Inet4Address, private val page: ByteArray) : AutoCloseable {
+internal class LiveStream(address: Inet4Address, private val page: ByteArray, private val levels: OutputLevels) : AutoCloseable {
     private val server = ServerSocket(0, 12, address)
     private val path = "/" + UUID.randomUUID().toString() + "/"
     val url = "http://${address.hostAddress}:${server.localPort}$path"
     data class Listener(val address: String, val kind: String)
+    private val authorizedVolumeReceivers = ConcurrentHashMap.newKeySet<String>()
+
+    fun allowVolume(id: String) {
+        if (id.matches(pcIdPattern)) authorizedVolumeReceivers.add(id)
+    }
+
     private val browsers = mutableMapOf<Socket, Listener>()
 
     fun listeners(): List<Listener> = synchronized(browsers) {
@@ -153,8 +160,42 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray) : 
         }
         if (!target.startsWith(path)) { reply("404 Not Found", "text/plain"); return }
         if (method == "OPTIONS") { reply("204 No Content", "text/plain"); return }
-        if (method !in setOf("GET", "HEAD")) { reply("405 Method Not Allowed", "text/plain"); return }
         val resource = target.removePrefix(path)
+        val control = resource.substringBefore('/')
+        val pc = resource.substringAfter('/', "").takeIf {
+            control in setOf("volume", "sync") && it.matches(pcIdPattern)
+        }
+        if (pc != null) {
+            if (pc !in authorizedVolumeReceivers) {
+                reply("404 Not Found", "text/plain")
+                return
+            }
+            when (method) {
+                "GET", "HEAD" -> {
+                    val value = if (control == "volume") levels.get(pc) else levels.delay(pc)
+                    if (value == null) reply("204 No Content", "text/plain")
+                    else reply("200 OK", "text/plain", value.toString().toByteArray())
+                }
+                "POST" -> {
+                    val origin = raw.lineSequence().firstOrNull { it.startsWith("Origin:", true) }
+                        ?.substringAfter(':')?.trim()
+                    if (origin != url.removeSuffix(path)) {
+                        reply("403 Forbidden", "text/plain")
+                        return
+                    }
+                    val value = requestTarget.substringAfter("?value=", "").toIntOrNull()
+                    val limits = if (control == "volume") 0..100 else -75..60000
+                    if (value == null || value !in limits) reply("400 Bad Request", "text/plain")
+                    else {
+                        if (control == "volume") levels.set(pc, value) else levels.setDelay(pc, value)
+                        reply("204 No Content", "text/plain")
+                    }
+                }
+                else -> reply("405 Method Not Allowed", "text/plain")
+            }
+            return
+        }
+        if (method !in setOf("GET", "HEAD")) { reply("405 Method Not Allowed", "text/plain"); return }
         when (resource) {
             "" -> reply("200 OK", "text/html; charset=utf-8", page)
             "live.pcm" -> {
@@ -245,6 +286,7 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray) : 
     }
 
     companion object {
+        private val pcIdPattern = Regex("[a-f0-9]{16}")
         const val MAX_DELAY_SEGMENTS = 8
         const val PLAYLIST_TYPE = "application/vnd.apple.mpegurl"
     }

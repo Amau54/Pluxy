@@ -20,6 +20,8 @@ class BroadcastService : Service() {
         const val RETRY_CAST = "com.pluxy.onde.RETRY_CAST"
         const val LOWER_VOLUME = "com.pluxy.onde.LOWER_VOLUME"
         const val RAISE_VOLUME = "com.pluxy.onde.RAISE_VOLUME"
+        const val SET_CAST_VOLUME = "com.pluxy.onde.SET_CAST_VOLUME"
+        const val SET_BLUETOOTH_VOLUME = "com.pluxy.onde.SET_BLUETOOTH_VOLUME"
         const val SET_VOLUME = "com.pluxy.onde.SET_VOLUME"
         const val TOGGLE_LOCAL_AUDIO = "com.pluxy.onde.TOGGLE_LOCAL_AUDIO"
         const val SET_CAST_DELAY = "com.pluxy.onde.SET_CAST_DELAY"
@@ -39,6 +41,12 @@ class BroadcastService : Service() {
         @Volatile var signalAt = 0L; private set
         @Volatile var active = false; private set
         @Volatile var url = ""; private set
+        @Volatile private var activeStream: LiveStream? = null
+
+        internal fun allowPcVolume(stream: String, id: String) {
+            activeStream?.takeIf { it.url == stream }?.allowVolume(id)
+        }
+
         @Volatile internal var wifiListeners = emptyList<LiveStream.Listener>()
             private set
         @Volatile var error = ""; private set
@@ -63,7 +71,8 @@ class BroadcastService : Service() {
     private val groupMixer by lazy { CastGroupMixer(this, main) }
     private var notification: BroadcastNotification? = null
     private var lastAudibleGain = 100
-    private var lastAudibleCastVolume = 30
+    private val levels by lazy { OutputLevels(this) }
+    private var bluetoothEnabled = false
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() { stopSelf() }
     }
@@ -100,11 +109,20 @@ class BroadcastService : Service() {
         val available = profileBluetooth && audioManager.bluetoothMediaOutputs().isNotEmpty()
         if (!force && available == profileOutputAvailable) return
         profileOutputAvailable = available
+        bluetoothEnabled = available
         if (available) {
             restoreLocalAudio()
-            if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0)
-                runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 1, 0) }
+            updateBluetoothVolume()
         } else muteLocalAudio()
+    }
+
+    private fun updateBluetoothVolume() {
+        if (!bluetoothEnabled || audioManager.bluetoothMediaOutputs().isEmpty()) return
+        val stream = AudioManager.STREAM_MUSIC
+        if (savedLocalVolume == null) savedLocalVolume = audioManager.getStreamVolume(stream)
+        val max = audioManager.getStreamMaxVolume(stream)
+        val volume = (max * gainPercent * levels.get("bluetooth") + 5000) / 10000
+        runCatching { audioManager.setStreamVolume(stream, volume, 0) }
     }
 
     private fun applyProfile(intent: Intent) {
@@ -119,13 +137,13 @@ class BroadcastService : Service() {
         if (audioManager.isVolumeFixed || audioManager.getStreamVolume(stream) == 0) return
         val previous = audioManager.getStreamVolume(stream)
         runCatching { audioManager.setStreamVolume(stream, 0, 0) }
-        if (audioManager.getStreamVolume(stream) == 0) savedLocalVolume = previous
+        if (savedLocalVolume == null && audioManager.getStreamVolume(stream) == 0) savedLocalVolume = previous
     }
 
     private fun restoreLocalAudio() {
         val previous = savedLocalVolume ?: return
         savedLocalVolume = null
-        if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+        if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0 || bluetoothEnabled) {
             runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, previous, 0) }
         }
     }
@@ -135,22 +153,16 @@ class BroadcastService : Service() {
         val hasSignal = signalAt > 0 && now - signalAt < 2500
         val status = when {
             cast.volumeFailed -> "Le récepteur n’a pas confirmé le réglage"
-            (castVolumePercent ?: gainPercent) == 0 -> "Son coupé"
+            gainPercent == 0 -> "Son coupé"
             url.isEmpty() -> "Préparation du direct…"
             !hasSignal -> "En attente de son"
             else -> casting.ifEmpty { "Signal audio capté" }
         }
-        val volumeLabel = when {
-            castGroup != null -> "Volume du groupe"
-            castVolumePercent != null -> "Volume Cast"
-            else -> "Transmission"
-        }
-        notification?.update(castVolumePercent ?: gainPercent, status, volumeLabel)
+        notification?.update(gainPercent, status, "Volume général")
     }
 
     private fun refreshCastVolume() {
         castVolumePercent = cast.receiverVolume()
-        castVolumePercent?.takeIf { it > 0 }?.let { lastAudibleCastVolume = it }
     }
 
     private fun handleMediaAction(action: String, requested: Int = 0) {
@@ -159,26 +171,20 @@ class BroadcastService : Service() {
             return
         }
         refreshCastVolume()
-        val remote = castVolumePercent
-        val previous = remote ?: gainPercent
-        val restore = if (remote != null) lastAudibleCastVolume else lastAudibleGain
+        val previous = gainPercent
         val next = when (action) {
             LOWER_VOLUME -> previous - 5
             RAISE_VOLUME -> previous + 5
             SET_VOLUME -> requested
             MUTE -> 0
-            UNMUTE -> if (previous == 0) restore else previous
-            TOGGLE_MUTE -> if (previous == 0) restore else 0
+            UNMUTE -> if (previous == 0) lastAudibleGain else previous
+            TOGGLE_MUTE -> if (previous == 0) lastAudibleGain else 0
             else -> return
         }.coerceIn(0, 100)
         if (next != previous) {
-            if (remote != null) {
-                cast.setReceiverVolume(next)
-                refreshCastVolume()
-            } else {
-                if (previous > 0 && next == 0) lastAudibleGain = previous
-                gainPercent = next
-            }
+            if (previous > 0 && next == 0) lastAudibleGain = previous
+            gainPercent = next
+            updateBluetoothVolume()
         }
         refreshNotification()
     }
@@ -197,12 +203,26 @@ class BroadcastService : Service() {
             else profileCast = null
             return START_NOT_STICKY
         }
+        if (action == SET_CAST_VOLUME || action == SET_BLUETOOTH_VOLUME) {
+            if (!active) stopSelf()
+            else {
+                val value = intent.getIntExtra(VOLUME_PERCENT, 100).coerceIn(0, 100)
+                if (action == SET_CAST_VOLUME) { cast.setReceiverVolume(value); refreshCastVolume() }
+                else { levels.set("bluetooth", value); updateBluetoothVolume() }
+            }
+            return START_NOT_STICKY
+        }
         if (action == TOGGLE_LOCAL_AUDIO) {
             if (active) {
                 if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
                     if (savedLocalVolume != null) restoreLocalAudio()
                     else runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 1, 0) }
-                } else muteLocalAudio()
+                    bluetoothEnabled = audioManager.bluetoothMediaOutputs().isNotEmpty()
+                    updateBluetoothVolume()
+                } else {
+                    bluetoothEnabled = false
+                    muteLocalAudio()
+                }
                 localAudioMuted = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0
             } else stopSelf()
             return START_NOT_STICKY
@@ -248,8 +268,9 @@ class BroadcastService : Service() {
             val ip = cm.getLinkProperties(network)?.linkAddresses?.map { it.address }
                 ?.filterIsInstance<Inet4Address>()?.firstOrNull()
                 ?: throw IllegalStateException("Connectez le téléphone au Wi-Fi ou à Ethernet.")
-            val source = LiveStream(ip, assets.open("listen.html").use { it.readBytes() })
+            val source = LiveStream(ip, assets.open("listen.html").use { it.readBytes() }, levels)
             stream = source
+            activeStream = source
             source.start()
             val consent = intent.getParcelableExtra<Intent>("consent") ?: error("Autorisation manquante.")
             val token = getSystemService(MediaProjectionManager::class.java)
@@ -263,7 +284,7 @@ class BroadcastService : Service() {
             Thread({
                 try {
                     PlaybackCapture.run(token, source, { capturing },
-                        { if (castVolumePercent == null) gainPercent else 100 }) { peak ->
+                        { gainPercent }) { peak ->
                         if (capturing) {
                             level = peak
                             if (peak > 0.001f) signalAt = SystemClock.elapsedRealtime()
@@ -291,6 +312,7 @@ class BroadcastService : Service() {
         gainPercent = 100
         castVolumePercent = null
         castDelaySegments = 0
+        activeStream = null
         wifiListeners = emptyList()
         castGroup = null
         level = 0f; signalAt = 0L; url = ""; casting = ""; active = false

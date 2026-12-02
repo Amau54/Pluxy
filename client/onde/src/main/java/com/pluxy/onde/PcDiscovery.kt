@@ -16,7 +16,7 @@ import java.net.URI
 import java.util.UUID
 
 internal class PcDiscovery(context: Context) {
-    data class Player(val id: String, val name: String, val address: InetAddress, val token: String)
+    data class Player(val id: String, val name: String, val address: InetAddress, val token: String, val signedOffers: Boolean = false)
     private val connections = context.getSystemService(ConnectivityManager::class.java)
 
     fun find(): List<Player> {
@@ -50,6 +50,7 @@ internal class PcDiscovery(context: Context) {
                 try {
                     socket.send(request, target)
                     sent = true
+                    socket.send("ONDE_DISCOVER_2\t$nonce", target)
                 } catch (_: IOException) {
                     // The other broadcast address can still be reachable.
                 }
@@ -59,10 +60,11 @@ internal class PcDiscovery(context: Context) {
             while (true) {
                 val packet = socket.receiveUntil(deadline) ?: break
                 val fields = packet.text().split('\t')
-                if (packet.port != PORT || fields.size != 5 || fields[0] != "ONDE_PC_1" || fields[1] != nonce) continue
+                if (packet.port != PORT || fields.size != 5 || fields[0] !in setOf("ONDE_PC_1", "ONDE_PC_2") || fields[1] != nonce) continue
                 val (id, token, name) = fields.drop(2)
                 if (id.matches(Regex("[a-f0-9]{16}")) && token.matches(Regex("[a-f0-9]{32}")) && name.length in 1..60) {
-                    found[id] = Player(id, name, packet.address, token)
+                    val signed = fields[0] == "ONDE_PC_2"
+                    if (signed || id !in found) found[id] = Player(id, name, packet.address, token, signed)
                 }
             }
         }
@@ -77,11 +79,14 @@ internal class PcDiscovery(context: Context) {
                 connections.getLinkProperties(network)?.linkAddresses?.any { it.address == local } == true
             }?.tryBind(socket)
             socket.connect(player.address, PORT)
-            socket.send("ONDE_OFFER_1\t$nonce\t${player.token}\t$url", player.address)
+            val offer = if (player.signedOffers) PcIdentity.signedOffer(nonce, player.token, url)
+                else "ONDE_OFFER_1\t$nonce\t${player.token}\t$url"
+            socket.send(offer, player.address)
             val deadline = SystemClock.elapsedRealtime() + 1500
             while (true) {
                 val packet = socket.receiveUntil(deadline) ?: return "Pas de réponse de ${player.name}"
                 when (packet.text()) {
+                    "ONDE_ACK_1\t$nonce\tplaying" -> return "Lecture lancée sur ${player.name}"
                     "ONDE_ACK_1\t$nonce\tpending" -> return "Demande envoyée à ${player.name}"
                     "ONDE_ACK_1\t$nonce\tbusy" -> return "Une demande est déjà ouverte sur ${player.name}"
                 }
