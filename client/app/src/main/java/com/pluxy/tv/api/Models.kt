@@ -9,7 +9,14 @@ data class DiscTitle(val key: String, @Json(name = "item_id") val itemId: String
 
 @JsonClass(generateAdapter = true)
 data class DiscCatalogue(val kind: String, @Json(name = "default_title") val defaultTitle: String,
-                         val titles: List<DiscTitle>)
+                         val titles: List<DiscTitle>,
+                         @Json(name = "menu_type") val menuType: String? = null,
+                         @Json(name = "disc_name") val discName: String? = null,
+                         val artwork: String? = null,
+                         @Json(name = "original_menu_available") val originalMenuAvailable: Boolean = false)
+
+@JsonClass(generateAdapter = true)
+data class DiscMenuSession(val session: String)
 
 /** Élément de bibliothèque renvoyé par /api/library/items */
 @JsonClass(generateAdapter = true)

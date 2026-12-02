@@ -1,0 +1,215 @@
+<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Écouter · Pluxy Onde</title><style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#101e1a;color:#edf6ed}
+body{min-height:92svh;display:grid;place-items:center;margin:0;padding:16px}
+main{max-width:28rem;width:100%;box-sizing:border-box;padding:clamp(20px,7vw,48px);background:#19382d;border-radius:28px}
+header{font-weight:650;letter-spacing:.12em;color:#b3ebc7}h1{font:normal clamp(38px,9vw,62px)/1.04 Georgia,serif;margin:64px 0 20px}p{color:#c6d6cd;line-height:1.5}audio{width:100%;margin-top:20px}
+details{margin-top:20px;padding-top:14px;border-top:1px solid #54806c}
+summary{cursor:pointer;font-weight:650;color:#b3ebc7;min-height:36px}
+.sync-label{display:flex;justify-content:space-between;gap:12px;font-size:14px}
+input[type=range]{width:100%;accent-color:#b3ebc7;min-height:44px;margin:0}
+.sync-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+button{font:inherit;color:#edf6ed;background:#204839;border:1px solid #54806c;border-radius:10px;padding:8px 12px;min-height:44px}
+button:focus-visible,summary:focus-visible,input:focus-visible{outline:2px solid #b3ebc7;outline-offset:3px}
+.sync-help{font-size:13px;margin:0 0 12px}
+[hidden]{display:none}
+</style>
+<main>
+  <header>◖))) &nbsp; PLUXY ONDE</header>
+  <h1>Le son du téléphone.</h1>
+  <div class="sync-actions"><button id="fast" type="button">Écouter en mode rapide</button></div>
+  <details id="fallback">
+    <summary>Lecteur de secours</summary>
+    <audio controls preload="none" aria-label="Lecteur du direct"></audio>
+  </details>
+  <p id="state" role="status"></p>
+  <details>
+    <summary>Synchronisation</summary>
+    <p class="sync-help">− avance le son en mode rapide · + le retarde</p>
+    <label class="sync-label" for="delay">Décalage PC <output id="delay-value" for="delay">0 ms</output></label>
+    <input id="delay" type="range" min="0" max="10000" value="0" step="25" disabled>
+    <div class="sync-actions">
+      <button id="earlier" type="button" aria-label="Avancer de 25 millisecondes" disabled>−25 ms</button>
+      <button id="later" type="button" aria-label="Retarder de 25 millisecondes" disabled>+25 ms</button>
+      <button id="enable-delay" type="button">Activer le réglage</button>
+      <button id="live" type="button">Revenir au direct</button>
+    </div>
+    <p id="sync-status" role="status" class="sync-help"></p>
+  </details>
+</main>
+<script>
+const player = document.querySelector('audio');
+const state = document.querySelector('#state');
+const slider = document.querySelector('#delay');
+const delayValue = document.querySelector('#delay-value');
+const enable = document.querySelector('#enable-delay');
+const syncStatus = document.querySelector('#sync-status');
+const stream = player.canPlayType('application/vnd.apple.mpegurl') ? 'live.m3u8' : 'live.aac';
+const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+const fast = document.querySelector('#fast');
+const earlier = document.querySelector('#earlier');
+const later = document.querySelector('#later');
+const NORMAL_BUFFER = 0.09;
+const MAX_ADVANCE_MS = 75;
+let context;
+let source;
+let delay;
+let fastSession;
+let committedAdvance = 0;
+player.src = stream;
+player.onplaying = () => {
+  stopFast();
+  slider.min = '0';
+  updateDelay();
+  state.textContent = 'En direct';
+};
+player.onwaiting = () => state.textContent = 'Mise en mémoire tampon…';
+player.onerror = () => state.textContent = 'Lecture interrompue. Vérifiez la diffusion sur le téléphone, puis rechargez la page.';
+player.onpause = () => { if (!fastSession) state.textContent = 'En pause'; };
+
+function updateDelay() {
+  const ms = Number(slider.value);
+  delayValue.value = new Intl.NumberFormat('fr', {signDisplay:'exceptZero'}).format(ms) + ' ms';
+  slider.setAttribute('aria-valuetext', delayValue.value);
+  if (delay) delay.delayTime.value = Math.max(0, ms) / 1000;
+  earlier.disabled = slider.disabled || ms <= Number(slider.min);
+  later.disabled = slider.disabled || ms >= Number(slider.max);
+}
+
+function commitDelay() {
+  const advance = Math.min(0, Number(slider.value));
+  if (fastSession && advance !== committedAdvance) {
+    stopFast();
+    playFast();
+  }
+}
+
+for (const [button, step] of [[earlier, -25], [later, 25]]) {
+  button.addEventListener('click', () => {
+    slider.value = String(Number(slider.value) + step);
+    updateDelay();
+    commitDelay();
+  });
+}
+
+function connectDelay() {
+  source?.disconnect();
+  fastSession?.output?.disconnect();
+  delay?.disconnect();
+  delay = context.createDelay(10);
+  source?.connect(delay);
+  fastSession?.output?.connect(delay);
+  delay.connect(context.destination);
+  updateDelay();
+}
+
+function stopFast() {
+  const session = fastSession;
+  if (!session) return;
+  fastSession = null;
+  session.controller.abort();
+  session.output?.disconnect();
+  if (delay) connectDelay();
+  fast.textContent = 'Écouter en mode rapide';
+}
+
+async function playFast() {
+  const session = {controller: new AbortController()};
+  fastSession = session;
+  fast.textContent = 'Arrêter le mode rapide';
+  state.textContent = 'Connexion au téléphone…';
+  player.pause();
+  try {
+    context ||= new AudioContextClass({latencyHint: 'interactive'});
+    await context.resume();
+    if (fastSession !== session) return;
+    session.output = context.createGain();
+    slider.min = String(-MAX_ADVANCE_MS);
+    slider.disabled = false;
+    committedAdvance = Math.min(0, Number(slider.value));
+    const bufferSeconds = NORMAL_BUFFER + committedAdvance / 1000;
+    connectDelay();
+    enable.hidden = true;
+    const response = await fetch('live.pcm', {signal: session.controller.signal, cache: 'no-store'});
+    if (!response.ok || !response.body) throw new Error('Audio unavailable');
+    const reader = response.body.getReader();
+    // Stereo PCM, 48 kHz, little-endian. Reassemble packets across HTTP chunk boundaries.
+    const packet = new Uint8Array(4096);
+    const pcm = new DataView(packet.buffer);
+    let used = 0;
+    let next = 0;
+    while (fastSession === session) {
+      const {value, done} = await reader.read();
+      if (done) throw new Error('Audio ended');
+      for (let offset = 0; offset < value.length;) {
+        const count = Math.min(value.length - offset, packet.length - used);
+        packet.set(value.subarray(offset, offset + count), used);
+        used += count;
+        offset += count;
+        if (used < packet.length) continue;
+        used = 0;
+        const now = context.currentTime;
+        if (next - now > bufferSeconds + .12) continue;
+        if (next < now + .005) next = now + bufferSeconds;
+        const audio = context.createBuffer(2, packet.length / 4, 48000);
+        for (let channel = 0; channel < 2; channel++) {
+          const samples = audio.getChannelData(channel);
+          for (let i = 0; i < samples.length; i++) samples[i] = pcm.getInt16(i * 4 + channel * 2, true) / 32768;
+        }
+        const node = context.createBufferSource();
+        node.buffer = audio;
+        node.connect(session.output);
+        node.addEventListener('ended', () => node.disconnect(), {once:true});
+        node.start(next);
+        next += audio.duration;
+        state.textContent = 'Mode rapide en direct';
+      }
+    }
+  } catch {
+    if (fastSession !== session) return;
+    stopFast();
+    state.textContent = 'Mode rapide interrompu. Réessayez ou ouvrez le lecteur de secours.';
+  }
+}
+
+fast.addEventListener('click', () => {
+  if (fastSession) {
+    stopFast();
+    state.textContent = 'En pause';
+  } else playFast();
+});
+
+slider.addEventListener('input', updateDelay);
+slider.addEventListener('change', commitDelay);
+enable.addEventListener('click', async () => {
+  try {
+    if (!AudioContextClass) throw new Error('Web Audio unavailable');
+    context ||= new AudioContextClass();
+    await context.resume();
+    if (context.state !== 'running') throw new Error('Audio context suspended');
+    if (!source) {
+      source = context.createMediaElementSource(player);
+      connectDelay();
+    }
+    slider.disabled = false;
+    updateDelay();
+    enable.hidden = true;
+    syncStatus.textContent = '';
+  } catch {
+    syncStatus.textContent = 'Ce navigateur ne permet pas de régler le retard.';
+  }
+});
+
+document.querySelector('#live').addEventListener('click', () => {
+  slider.value = '0';
+  if (fastSession) {
+    stopFast();
+    playFast();
+    return;
+  }
+  if (source) connectDelay();
+  updateDelay();
+  player.src = stream + '?live=' + Date.now();
+  player.play().catch(() => { state.textContent = 'Appuyez sur Lecture pour reprendre.'; });
+});
+</script></html>

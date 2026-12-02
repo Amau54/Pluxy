@@ -16,7 +16,7 @@ namespace Pluxy {
         private SemaphoreSlim gate=new SemaphoreSlim(1,1);
         private int requestId;
         private bool disposed;
-        public async Task Start(string url,IntPtr host,string audio,double position,bool headless=false,bool audioOnly=false) {
+        public async Task Start(string url,IntPtr host,string audio,double position,bool headless=false,bool audioOnly=false,string discPath=null) {
             var executable=Path.Combine(Native.Root,"media","mpv.exe");
             if(!File.Exists(executable)) throw new IOException("Le moteur de lecture manque. Réinstallez Pluxy.");
             var name="pluxy-"+Guid.NewGuid().ToString("N");
@@ -25,13 +25,27 @@ namespace Pluxy {
             else { if(audioOnly) { arguments.Add("--vo=null"); arguments.Add("--vid=no"); } else arguments.Add("--wid="+unchecked((uint)host.ToInt64())); arguments.Add("--ao=wasapi"); }
             if(audio=="passthrough" || audio=="auto") { arguments.Add("--audio-spdif=ac3,dts,dts-hd,eac3,truehd"); arguments.Add("--audio-stream-silence=yes"); if(audio=="passthrough") arguments.Add("--audio-exclusive=yes"); }
             else if(audio=="compatible") arguments.Add("--audio-channels=stereo");
-            arguments.Add("--start="+position.ToString("0.###",System.Globalization.CultureInfo.InvariantCulture));
+            if(discPath==null) arguments.Add("--start="+position.ToString("0.###",System.Globalization.CultureInfo.InvariantCulture));
+            else {
+                arguments.Add("--disc-menu=yes");
+                arguments.Add("--bluray-device="+discPath);
+                arguments.Add("--cache=no");
+            }
             arguments.Add("--"); arguments.Add(url);
-            process=Process.Start(Native.StartInfo(executable,arguments));
+            var launch=Native.StartInfo(executable,arguments);
+            if(discPath!=null) {
+                var jar=Path.Combine(Native.Root,"media","bdj","libbluray-j2se-1.5.0.jar");
+                if(File.Exists(jar)) launch.EnvironmentVariables["LIBBLURAY_CP"]=jar;
+            }
+            process=Process.Start(launch);
             for(int attempt=0;attempt<30;attempt++) {
                 if(process.HasExited) throw new IOException("Le moteur vidéo n'a pas démarré.");
                 var candidate=new NamedPipeClientStream(".",name,PipeDirection.InOut,PipeOptions.Asynchronous);
-                try { await Task.Run(()=>candidate.Connect(250)); pipe=candidate; break; }
+                try {
+                    await Task.Run(()=>candidate.Connect(250));
+                    if(disposed) { candidate.Dispose(); throw new ObjectDisposedException("MpvSession"); }
+                    pipe=candidate; break;
+                }
                 catch(TimeoutException) { candidate.Dispose(); }
                 if(disposed) throw new ObjectDisposedException("MpvSession");
             }

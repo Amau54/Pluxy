@@ -243,6 +243,68 @@ class PluxyApi(val baseUrl: String, val sessionId: String = UUID.randomUUID().to
             }
     }
 
+    sealed interface DiscMenuFrame {
+        data object Pending : DiscMenuFrame
+        data class Image(val jpeg: ByteArray) : DiscMenuFrame
+        data class Selected(val key: String, val positionMs: Long) : DiscMenuFrame
+    }
+
+    private fun Response.discMenuError(): ApiException {
+        val detail = runCatching { org.json.JSONObject(peekBody(4096).string()).optString("detail") }.getOrNull()
+        return ApiException(code, detail?.takeIf(String::isNotBlank) ?: "Menu Blu-ray indisponible (HTTP $code).")
+    }
+
+    suspend fun openDiscMenu(itemId: String): String = withContext(Dispatchers.IO) {
+        val path = "/api/discs/${android.net.Uri.encode(itemId)}/original-menu"
+        http.newCall(Request.Builder().url(abs(path)).post(ByteArray(0).toRequestBody()).build())
+            .awaitResult { response ->
+                if (!response.isSuccessful) throw response.discMenuError()
+                val value = moshi.adapter(DiscMenuSession::class.java).fromJson(response.bodyOrThrow())?.session
+                value?.takeIf { it.matches(Regex("[a-f0-9]{32}")) }
+                    ?: throw IOException("Session Blu-ray invalide.")
+            }
+    }
+
+    suspend fun discMenuFrame(session: String, action: String?): DiscMenuFrame = withContext(Dispatchers.IO) {
+        val url = abs("/api/disc-menu/$session").toHttpUrl().newBuilder()
+        val request = Request.Builder()
+        if (action != null) {
+            url.addQueryParameter("action", action)
+            request.post(ByteArray(0).toRequestBody())
+        }
+        http.newCall(request.url(url.build()).build()).awaitResult { response ->
+            when (response.code) {
+                202 -> DiscMenuFrame.Pending
+                204 -> DiscMenuFrame.Selected(
+                    response.header("X-Pluxy-Disc-Title") ?: throw IOException("Titre Blu-ray manquant."),
+                    response.header("X-Pluxy-Disc-Position")?.toLongOrNull()?.coerceAtLeast(0) ?: 0
+                )
+                200 -> {
+                    val image = response.body ?: throw IOException("Image Blu-ray manquante.")
+                    val maximum = 512 * 1024
+                    val bytes = image.byteStream().use { input ->
+                        val out = ByteArrayOutputStream()
+                        val buffer = ByteArray(8192)
+                        while (true) {
+                            val size = input.read(buffer)
+                            if (size < 0) break
+                            if (out.size() + size > maximum) throw IOException("Image Blu-ray trop grande.")
+                            out.write(buffer, 0, size)
+                        }
+                        out.toByteArray()
+                    }
+                    DiscMenuFrame.Image(bytes)
+                }
+                else -> throw response.discMenuError()
+            }
+        }
+    }
+
+    suspend fun closeDiscMenu(session: String) {
+        http.newCall(Request.Builder().url(abs("/api/disc-menu/$session")).delete().build())
+            .awaitResult { Unit }
+    }
+
     suspend fun diagnose(itemId: String): PlaybackDecision = withContext(Dispatchers.IO) {
         requestDecision("/api/playback/diagnose", itemId)
     }

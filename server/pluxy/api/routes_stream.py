@@ -12,12 +12,14 @@ Flux côté client :
 from __future__ import annotations
 
 import asyncio
+import base64
 import math
 import os
 import re
 import subprocess
 import threading
 from pathlib import Path
+from typing import Literal
 
 import anyio
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -36,11 +38,13 @@ from ..probe import probe
 from ..profiles import reader_watch
 from ..state import AppState, get_state
 from ..tools import NO_WINDOW
-from ..security import playback_key, session_token
+from ..security import client_key, playback_key, require_local_admin, session_token
 from ..transcoder import build_direct_stream_cmd, build_transcode_cmd
 from ..conversion import available_profiles, conversion_decision
 from ..subtitle_seek import shift_subtitles
 from ..discs import DiscError, inspect_disc, remux_command
+from ..disc_metadata import disc_presentation
+from ..disc_menu_session import menu_engine, menu_session, start_menu
 
 router = APIRouter(tags=["stream"])
 
@@ -265,12 +269,97 @@ def disc_titles(item_id: str, request: Request):
     except DiscError as exc:
         raise HTTPException(422, str(exc)) from exc
     base = item_id.split("~", 1)[0]
+    menu_type, disc_name, artwork = (
+        disc_presentation(st.cfgm.cfg.ffmpeg.ffprobe_path, item.path)
+        if disc.kind == "bluray" else (None, None, b"")
+    )
     titles = sorted(disc.titles, key=lambda title: (title.key != disc.default_title, title.key))
     return {"kind": disc.kind, "default_title": disc.default_title,
+            "menu_type": menu_type, "disc_name": disc_name,
+            "original_menu_available": menu_type in {"bdj", "hdmv"} and menu_engine() is not None,
+            "artwork": base64.b64encode(artwork).decode("ascii") if artwork else None,
             "titles": [{"key": title.key, "item_id": f"{base}~{title.key}", "duration": title.duration,
                         "label": ("Titre principal probable" if title.key == disc.default_title and disc.kind == "bluray"
                                   else "Titre " + str(int(title.key[2:] if title.key.startswith("bd") else title.key[3:]))) }
                        for title in titles]}
+
+
+def _disc_menu_owner(request: Request) -> tuple[str, str]:
+    token = session_token(request)
+    if not token:
+        raise HTTPException(400, "Une session lecteur Pluxy est nécessaire.")
+    return client_key(request), token
+
+
+@router.post("/api/discs/{item_id}/original-menu")
+def open_disc_menu(item_id: str, request: Request):
+    owner = _disc_menu_owner(request)
+    engine = menu_engine()
+    if engine is None:
+        raise HTTPException(503, "Le moteur Blu-ray du serveur PC est indisponible.")
+    st = get_state(request)
+    item = st.library.get(item_id) if "~" not in item_id else None
+    if item is None or item.container != "iso":
+        raise HTTPException(404, "Disque introuvable")
+    try:
+        executable = st.cfgm.cfg.ffmpeg.ffprobe_path
+        disc = inspect_disc(executable, item.path)
+        if disc.kind != "bluray" or disc_presentation(executable, item.path)[0] not in {"bdj", "hdmv"}:
+            raise DiscError("Le disque ne déclare pas de menu Blu-ray compatible.")
+        session = start_menu(engine, item.path, disc, owner)
+    except (DiscError, OSError) as exc:
+        raise HTTPException(422, str(exc) if isinstance(exc, DiscError) else "Impossible de démarrer le moteur Blu-ray.") from exc
+    return {"session": session.id}
+
+
+DiscMenuKey = Literal["up", "down", "left", "right", "select", "menu", "popup", "prev"]
+
+
+@router.get("/api/disc-menu/{session_id}")
+@router.post("/api/disc-menu/{session_id}")
+def disc_menu_frame(session_id: str, request: Request, action: DiscMenuKey | None = None):
+    session = menu_session(session_id, _disc_menu_owner(request))
+    if session is None:
+        raise HTTPException(404, "La session Blu-ray est terminée.")
+    try:
+        frame, selection = session.snapshot(action if request.method == "POST" else None)
+    except DiscError as exc:
+        session.close()
+        raise HTTPException(422, str(exc)) from exc
+    headers = {"Cache-Control": "no-store"}
+    if selection:
+        title, position = selection
+        return Response(status_code=204, headers={**headers, "X-Pluxy-Disc-Title": title.key,
+                                                  "X-Pluxy-Disc-Position": str(position)})
+    if frame is None:
+        return Response(status_code=202, headers=headers)
+    return Response(frame, media_type="image/jpeg", headers=headers)
+
+
+@router.delete("/api/disc-menu/{session_id}", status_code=204)
+def stop_disc_menu(session_id: str, request: Request):
+    session = menu_session(session_id, _disc_menu_owner(request))
+    if session is not None:
+        session.close()
+    return Response(status_code=204)
+
+
+@router.get("/api/discs/{item_id}/local-menu")
+def local_disc_menu(item_id: str, request: Request):
+    require_local_admin(request)
+    st = get_state(request)
+    item = st.library.get(item_id) if "~" not in item_id else None
+    if item is None or item.container != "iso":
+        raise HTTPException(404, "Disque introuvable")
+    executable = st.cfgm.cfg.ffmpeg.ffprobe_path
+    try:
+        disc = inspect_disc(executable, item.path)
+    except (DiscError, OSError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    menu_type, _, _ = disc_presentation(executable, item.path) if disc.kind == "bluray" else (None, None, b"")
+    if menu_type not in {"hdmv", "bdj"}:
+        raise HTTPException(422, "Le disque ne déclare pas de menu Blu-ray compatible.")
+    return {"path": str(Path(item.path).resolve()), "menu_type": menu_type}
 
 
 @router.post("/api/playback/decide", response_model=PlaybackDecision)

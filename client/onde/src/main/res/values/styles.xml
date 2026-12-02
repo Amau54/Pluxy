@@ -1,0 +1,4 @@
+<resources><style name="OndeTheme" parent="Theme.AppCompat.NoActionBar">
+    <item name="colorAccent">#AAE8BE</item><item name="android:windowBackground">#0F1C19</item>
+    <item name="android:fontFamily">sans</item>
+</style></resources>

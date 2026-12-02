@@ -25,3 +25,18 @@ def test_remux_carries_languages_without_changing_audio_payload():
     cmd = remux_command("ffmpeg", "film.iso", "bd00000", 0, audio_languages=["eng", "fra"])
     assert cmd[cmd.index("-metadata:s:a:1") + 1] == "language=fra"
     assert "-c:a" not in cmd
+def test_menu_type_uses_top_menu_and_handles_absent_or_truncated_index():
+    from pluxy.disc_metadata import parse_menu_type
+
+    data = bytearray(108)
+    data[:8] = b"INDX0300"
+    data[8:12] = (78).to_bytes(4, "big")
+    data[78:82] = (26).to_bytes(4, "big")
+    data[82] = 0x40  # First Play is HDMV and can differ from Top Menu.
+    data[94] = 0x80
+    assert parse_menu_type(data) == "bdj"
+    data[94] = 0x40
+    assert parse_menu_type(data) == "hdmv"
+    data[100:102] = b"\xff\xff"
+    assert parse_menu_type(data) == "none"
+    assert parse_menu_type(data[:-1]) is None

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Bitmap
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -43,6 +44,7 @@ object CompactChoiceMenu {
         dismissOnSelect: Boolean = true,
         onSelect: (String) -> Unit,
         onDismiss: (() -> Unit)? = null,
+        headerArtwork: Bitmap? = null,
     ): PopupWindow? {
         if (activity.isFinishing || activity.isDestroyed || !anchor.isAttachedToWindow) return null
         if (choices.isEmpty() && actions.isEmpty()) return null
@@ -95,6 +97,15 @@ object CompactChoiceMenu {
             clipToOutline = true
         }
         ViewCompat.setAccessibilityPaneTitle(root, title)
+
+        headerArtwork?.let { artwork ->
+            val image = ImageView(activity).apply {
+                setImageBitmap(artwork)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            root.addView(image, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(88)))
+        }
 
         val heading = TextView(activity).apply {
             text = title

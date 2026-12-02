@@ -15,7 +15,7 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: System.Reflection.AssemblyDescription("Lecteur et serveur multimédia Pluxy")]
 [assembly: System.Reflection.AssemblyCompany("Pluxy")]
 [assembly: System.Reflection.AssemblyProduct("Pluxy")]
-[assembly: System.Reflection.AssemblyVersion("1.8.40.0")]
+[assembly: System.Reflection.AssemblyVersion("1.8.41.0")]
 
 namespace Pluxy {
     internal static class Program {
@@ -44,6 +44,7 @@ namespace Pluxy {
         private readonly MusicSession music;
         private readonly EventWaitHandle signal=new EventWaitHandle(false,EventResetMode.AutoReset,Native.InstanceName+"Show");
         private NotifyIcon tray;
+        private OndeReceiver ondeReceiver;
         private ToolStripMenuItem startServer,stopServer,restartServer,serverStatus;
         private readonly System.Windows.Forms.Timer serverMonitor=new System.Windows.Forms.Timer { Interval=4000 };
         private bool checkingServer;
@@ -70,7 +71,10 @@ namespace Pluxy {
             if(args.Contains("--server")) { prefs.mode="server"; prefs.Save(); }
             Controls.Add(browser);
             if(screenshot!=null) { StartPosition=FormStartPosition.Manual; Location=new Point(-30000,-30000); }
-            Shown+=async(s,e)=>await Initialize();
+            Shown+=async(s,e)=> {
+                if(screenshot==null) ondeReceiver=OndeReceiver.Start(this);
+                await Initialize();
+            };
             Activated+=async(s,e)=> { if(updateChecksReady) await CheckAutomaticUpdate(); };
             FormClosing+=async(s,e)=> {
                 if(e.CloseReason==CloseReason.WindowsShutDown || e.CloseReason==CloseReason.TaskManagerClosing || e.CloseReason==CloseReason.ApplicationExitCall) quitting=true;
@@ -82,6 +86,7 @@ namespace Pluxy {
                 if(shutdownComplete) return;
                 e.Cancel=true; if(shuttingDown) return; shuttingDown=true;
                 quitting=true; signal.Set();
+                if(ondeReceiver!=null) ondeReceiver.Dispose();
                 await Task.WhenAll(players.ToArray().Select(player=>player.Shutdown()));
                 await music.Stop(); music.Dispose();
                 serverMonitor.Stop(); serverMonitor.Dispose();
@@ -395,14 +400,22 @@ namespace Pluxy {
                     var item=Native.Object(await api.Api("item",args)); string itemId=Native.Text(item,"id");
                     if(Native.Text(item,"kind")=="audio") { await music.Play(item,await api.Group(itemId,"audio"),prefs.audio); result=true; }
                     else {
-                    await music.Stop();
-                    double start=Math.Max(0,Native.Number(args,"start_ms")/1000);
-                    var subtitles=item.ContainsKey("subtitles")?item["subtitles"] as object[]:null;
-                    object[] queue=null;
-                    if(Native.Text(item,"kind")=="series") queue=await api.Group(itemId,"series");
-                    var player=new PlayerWindow(api,itemId,MediaPresentation.PlaybackTitle(item),api.Server+"/stream/direct/"+LibraryClient.ItemPath(itemId),prefs.audio,start,subtitles,queue,item);
-                    player.AutoSkipChanged+=(intros,credits)=> { prefs.autoSkipIntros=intros; prefs.autoSkipCredits=credits; prefs.StoreReader(api.Server,api.ProfileId); prefs.Save(); Event("preferencesChanged",ReaderState()); };
-                    players.Add(player); player.FormClosed+=(s,e)=> { players.Remove(player); player.ProgressIds.Add(player.MediaId); foreach(var savedId in player.ProgressIds) Event("progressUpdated",new { id=savedId }); }; player.Show(this); result=true; }
+                        await music.Stop();
+                        var discPath=Native.Text(item,"container")=="iso"?await api.FindLocalDiscMenu(itemId):null;
+                        if(discPath!=null) {
+                            var disc=new BluRayWindow(MediaPresentation.PlaybackTitle(item),discPath,prefs.audio);
+                            disc.Show(this);
+                        } else {
+                            double start=Math.Max(0,Native.Number(args,"start_ms")/1000);
+                            var subtitles=item.ContainsKey("subtitles")?item["subtitles"] as object[]:null;
+                            object[] queue=null;
+                            if(Native.Text(item,"kind")=="series") queue=await api.Group(itemId,"series");
+                            var player=new PlayerWindow(api,itemId,MediaPresentation.PlaybackTitle(item),api.Server+"/stream/direct/"+LibraryClient.ItemPath(itemId),prefs.audio,start,subtitles,queue,item);
+                            player.AutoSkipChanged+=(intros,credits)=> { prefs.autoSkipIntros=intros; prefs.autoSkipCredits=credits; prefs.StoreReader(api.Server,api.ProfileId); prefs.Save(); Event("preferencesChanged",ReaderState()); };
+                            players.Add(player); player.FormClosed+=(s,e)=> { players.Remove(player); player.ProgressIds.Add(player.MediaId); foreach(var savedId in player.ProgressIds) Event("progressUpdated",new { id=savedId }); }; player.Show(this);
+                        }
+                        result=true;
+                    }
                 }
                 else result=await api.Api(method,args);
                 if(!quitting) browser.CoreWebView2.PostWebMessageAsJson(Native.Json.Serialize(new{id=id,result=result}));

@@ -1,0 +1,18 @@
+# Pluxy Onde
+
+Onde diffuse l’audio autorisé par Android vers Google Cast et les ordinateurs du réseau local. Le récepteur intégré à Pluxy pour Windows apparaît dans **Destinations** quand Pluxy est ouvert en mode lecteur ou serveur. Épinglez le PC pour le retrouver à l’accueil. Touchez sa ligne pour lui envoyer une demande de lecture que vous pouvez accepter sur le PC.
+
+[Télécharger l’APK de Pluxy Onde](https://github.com/Amau54/Pluxy/releases/download/onde-latest/Pluxy-Onde.apk)
+
+## Mises à jour
+
+Onde vérifie les mises à jour à l’ouverture et propose de télécharger une version compatible. Pour lancer une vérification manuelle, ouvrez **? → Mises à jour**. Android demande confirmation avant l’installation.
+
+Onde consulte la release GitHub `onde-latest` de `Amau54/Pluxy`. Le canal contient deux fichiers :
+
+- `Pluxy-Onde.apk`, l’APK signée.
+- `ONDE_BUILD_INFO.json`, le manifeste produit à partir de cette APK.
+
+Pour préparer une version, incrémentez `versionCode` et mettez à jour `versionName` dans `client/onde/build.gradle.kts`, puis exécutez `tools/Build-Onde-Update.ps1`. Le script utilise la clé indiquée par `PLUXY_ONDE_KEYSTORE`, `PLUXY_ONDE_KEY_ALIAS`, `PLUXY_ONDE_STORE_PASSWORD` et `PLUXY_ONDE_KEY_PASSWORD`. Pour les installations de test déjà signées avec la clé debug locale, utilisez `-UseLocalDebugKey` avec la même clé.
+
+Le dossier `dist/onde-update` contient les fichiers à joindre à la release `onde-latest`. Sur une release existante, envoyez l’APK avant de remplacer le manifeste. Onde vérifie le package, le code de version, l’empreinte SHA-256 et la correspondance du certificat avec l’application installée. Conservez la même clé pour les versions suivantes.

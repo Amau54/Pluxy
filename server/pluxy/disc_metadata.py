@@ -1,9 +1,11 @@
-"""Read only the selected Blu-ray playlist, never extract the video from the ISO."""
+"""Read small Blu-ray metadata files without extracting the video."""
 from functools import lru_cache
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
+from xml.etree import ElementTree
 
 from .tools import NO_WINDOW
 
@@ -86,31 +88,87 @@ def parse_playlist(data: bytes) -> tuple[dict[int, str], list[dict]]:
         return {}, []
 
 
-@lru_cache(maxsize=128)
-def _read(executable: str, path: str, size: int, modified: int, title: str):
+def _read_entry(executable: str, path: str, entry: str, limit: int) -> bytes:
     archive = Path(executable).resolve().parent / "7z.exe"
     command = str(archive) if archive.is_file() else shutil.which("7zz") or shutil.which("7z")
     if not command:
-        return {}, []
-    proc = subprocess.Popen([command, "e", "-so", "-bd", "-y", path,
-                             f"BDMV/PLAYLIST/{title[2:]}.mpls"], stdout=subprocess.PIPE,
+        return b""
+    proc = subprocess.Popen([command, "e", "-so", "-bd", "-spd", "-y", "--", path,
+                             entry], stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
     timer = threading.Timer(10, proc.kill)
     timer.start()
     try:
-        data = proc.stdout.read(1024 * 1024 + 1)
-        if len(data) > 1024 * 1024:
+        data = proc.stdout.read(limit + 1)
+        if len(data) > limit:
             proc.kill()
-            return {}, []
+            return b""
         if proc.wait(timeout=2) != 0:
-            return {}, []
-        return parse_playlist(data)
+            return b""
+        return data
     finally:
         timer.cancel()
         if proc.poll() is None:
             proc.kill()
         proc.wait()
         proc.stdout.close()
+
+
+@lru_cache(maxsize=128)
+def _read(executable: str, path: str, size: int, modified: int, title: str):
+    return parse_playlist(_read_entry(executable, path, f"BDMV/PLAYLIST/{title[2:]}.mpls", 1024 * 1024))
+
+
+def parse_menu_type(data: bytes) -> str | None:
+    if len(data) < 12 or data[:4] != b"INDX":
+        return None
+    offset = int.from_bytes(data[8:12], "big")
+    length = int.from_bytes(data[offset:offset + 4], "big")
+    if offset < 40 or length < 26 or offset + 4 + length > len(data):
+        return None
+    top = data[offset + 16:offset + 28]
+    kind = top[0] >> 6
+    if kind == 1:
+        return "none" if top[6:8] == b"\xff\xff" else "hdmv"
+    if kind == 2:
+        return "bdj"
+    return None
+
+
+@lru_cache(maxsize=32)
+def _disc_presentation(executable: str, path: str, size: int, modified: int) -> tuple[str | None, str | None, bytes]:
+    menu_type = parse_menu_type(_read_entry(executable, path, "BDMV/index.bdmv", 1024 * 1024))
+    if menu_type is None:
+        menu_type = parse_menu_type(_read_entry(executable, path, "BDMV/BACKUP/index.bdmv", 1024 * 1024))
+    namespace = {"di": "urn:BDA:bdmv;discinfo"}
+    for language in ("fra", "eng"):
+        xml = _read_entry(executable, path, f"BDMV/META/DL/bdmt_{language}.xml", 32 * 1024)
+        try:
+            content = xml.decode("utf-8-sig")
+            if not content or "<!" in content:
+                continue
+            root = ElementTree.fromstring(content)
+        except (UnicodeError, ElementTree.ParseError):
+            continue
+        name = " ".join((root.findtext(".//di:title/di:name", namespaces=namespace) or "").split())[:120]
+        for thumbnail in reversed(root.findall(".//di:thumbnail", namespace)):
+            href = thumbnail.get("href", "")
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}\.(?:jpe?g|png)", href, re.IGNORECASE):
+                continue
+            image = _read_entry(executable, path, f"BDMV/META/DL/{href}", 192 * 1024)
+            if image.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")):
+                return menu_type, name or None, image
+        if name:
+            return menu_type, name, b""
+    return menu_type, None, b""
+
+
+def disc_presentation(executable: str, path: str) -> tuple[str | None, str | None, bytes]:
+    try:
+        stat = Path(path).stat()
+        return _disc_presentation(executable, str(Path(path).resolve()), stat.st_size, stat.st_mtime_ns)
+    except (OSError, subprocess.SubprocessError):
+        return None, None, b""
 
 
 def playlist_metadata(executable: str, path: str, title: str):

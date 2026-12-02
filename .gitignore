@@ -64,7 +64,9 @@ dist/*.apk
 dist/*.aab
 dist/*.json
 dist/*.tmp
+dist/Pluxy-Onde-*-apercu.png
 dist/*SHA256SUMS.txt
+dist/onde-update/
 dist-ci/
 dist-release/
 dist-mapping/

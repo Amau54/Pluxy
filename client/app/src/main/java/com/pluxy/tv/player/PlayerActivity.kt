@@ -1766,6 +1766,7 @@ class PlayerActivity : ThemedActivity() {
         strategy: PlaybackStrategy = PlaybackStrategy.fromKey(
             PluxyApplication.playbackStrategy(this),
         ),
+        discPositionMs: Long? = null,
     ) {
         prepareJob?.cancel()
         clearTerminalPlaybackError()
@@ -1773,15 +1774,16 @@ class PlayerActivity : ThemedActivity() {
         setLoadingVisible(true)
         setStatus("Analyse du flux…")
         prepareJob = lifecycleScope.launch {
+            var explicitPosition = discPositionMs
             if (item.container.equals("iso", ignoreCase = true) && !item.id.contains("~")) {
                 try {
                     setStatus("Ouverture du disque…")
                     val disc = api.discTitles(item.id)
                     setLoadingVisible(false)
                     setStatus("")
-                    val selected = com.pluxy.tv.ui.DiscMenu.choose(this@PlayerActivity,
-                        findViewById(R.id.btnGear), disc)
-                    if (selected == null) { finish(); return@launch }
+                    val (selected, position) = chooseDiscContent(disc)
+                        ?: run { finish(); return@launch }
+                    explicitPosition = position
                     item = item.copy(id = selected.itemId, duration = selected.duration, size = 0)
                     setLoadingVisible(true)
                 } catch (error: CancellationException) {
@@ -1870,7 +1872,11 @@ class PlayerActivity : ThemedActivity() {
 
                     buildPlayer()
 
-                    if (!resumeHandled && progress.positionMs > 10_000 && !progress.watched) {
+                    val selectedPosition = explicitPosition
+                    if (selectedPosition != null) {
+                        resumeHandled = true
+                        if (selectedPosition > 0) goToAbsolute(selectedPosition)
+                    } else if (!resumeHandled && progress.positionMs > 10_000 && !progress.watched) {
                         resumeHandled = true
                         if (autoResume) {
                             goToAbsolute(progress.positionMs)
@@ -2245,16 +2251,49 @@ class PlayerActivity : ThemedActivity() {
 
     private fun chooseDiscTitle() {
         lifecycleScope.launch {
+            val wasPlaying = player?.playWhenReady == true
+            val current = player
             try {
                 val disc = api.discTitles(item.id.substringBefore("~"))
-                val selected = com.pluxy.tv.ui.DiscMenu.choose(this@PlayerActivity, findViewById(R.id.btnGear), disc, item.id.substringAfter("~", disc.defaultTitle))
+                val (selected, position) = chooseDiscContent(disc)
                     ?: return@launch
-                if (selected.itemId == item.id) return@launch
+                if (selected.itemId == item.id) {
+                    if (position != null) goToAbsolute(position)
+                    return@launch
+                }
                 playNextEpisode(item.copy(id = selected.itemId, duration = selected.duration, size = 0),
-                    markPreviousCompleted = false)
+                    markPreviousCompleted = false, discPositionMs = position)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { Toast.makeText(this@PlayerActivity, e.message ?: "Disque indisponible", Toast.LENGTH_LONG).show() }
+            finally { if (wasPlaying && current === player) current?.play() }
         }
+    }
+
+    private suspend fun chooseDiscContent(disc: com.pluxy.tv.api.DiscCatalogue): Pair<com.pluxy.tv.api.DiscTitle, Long?>? {
+        var offerOriginal = disc.originalMenuAvailable
+        while (!isFinishing && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+            when (val choice = com.pluxy.tv.ui.DiscMenu.choose(this, findViewById(R.id.btnGear),
+                disc.copy(originalMenuAvailable = offerOriginal), item.id.substringAfter("~", disc.defaultTitle))) {
+                null -> return null
+                is com.pluxy.tv.ui.DiscMenu.Choice.Title -> return choice.title to null
+                com.pluxy.tv.ui.DiscMenu.Choice.Original -> {
+                    player?.pause()
+                    try {
+                        val result = com.pluxy.tv.ui.OriginalDiscMenu.open(this, api, item.id.substringBefore("~"))
+                        if (result != null) {
+                            val title = disc.titles.firstOrNull { it.key == result.key }
+                                ?: throw java.io.IOException("Le titre choisi est indisponible.")
+                            return title to result.positionMs
+                        }
+                    } catch (error: CancellationException) { throw error }
+                    catch (error: Exception) {
+                        offerOriginal = false
+                        Toast.makeText(this, error.message ?: "Menu Blu-ray indisponible.", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+        return null
     }
 
     private fun findOnlineSubtitles() {
@@ -2940,6 +2979,7 @@ class PlayerActivity : ThemedActivity() {
         next: PluxyItem,
         markPreviousCompleted: Boolean = true,
         serverUrl: String = api.baseUrl,
+        discPositionMs: Long? = null,
     ) {
         cancelSeekRebuild()
         pendingSeekTargetMs = null
@@ -3013,7 +3053,7 @@ class PlayerActivity : ThemedActivity() {
         setLoadingVisible(true)
         setStatus("Préparation de l'épisode suivant…")
         prepareAndPlay(strategyOverride ?: if (forceDirectForLaunch) PlaybackStrategy.DIRECT
-            else PlaybackStrategy.fromKey(PluxyApplication.playbackStrategy(this)))
+            else PlaybackStrategy.fromKey(PluxyApplication.playbackStrategy(this)), discPositionMs)
         prefetchNextEpisode()
     }
 

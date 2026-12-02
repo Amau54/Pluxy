@@ -39,6 +39,15 @@ if (-not (Test-Path -LiteralPath (Join-Path $engine 'mpv.exe'))) {
     if ($LASTEXITCODE -ne 0) { throw 'Extraction du moteur vidéo impossible.' }
 }
 
+$bdjPackage = Join-Path $deps 'libbluray-bdj-1.5.0.deb'
+Get-BuildDependency -Url $locked.bdj.url -Target $bdjPackage -Sha256 $locked.bdj.sha256
+$bdj = Join-Path $deps 'libbluray-bdj-1.5.0'
+New-Item -ItemType Directory -Force -Path $bdj | Out-Null
+& tar.exe -xf $bdjPackage -C $bdj data.tar.xz
+if ($LASTEXITCODE -ne 0) { throw 'Extraction du paquet BD-J impossible.' }
+& tar.exe -xf (Join-Path $bdj 'data.tar.xz') -C $bdj
+if ($LASTEXITCODE -ne 0) { throw 'Extraction des composants BD-J impossible.' }
+
 # La sortie de compilation ne contient jamais les données d'une installation.
 if (Test-Path -LiteralPath $payload) {
     $resolved = (Resolve-Path -LiteralPath $payload).Path
@@ -52,6 +61,11 @@ Copy-Item -LiteralPath (Join-Path $repo 'assets\pluxy-logo.png') -Destination (J
 Copy-Item -Path (Join-Path $repo 'desktop\ui\*') -Destination (Join-Path $payload 'ui')
 foreach ($name in @('desktop-updates.js','desktop-updates.css')) { Copy-Item -LiteralPath (Join-Path $repo "server\pluxy\web\$name") -Destination (Join-Path $payload 'ui') }
 Copy-Item -LiteralPath (Join-Path $engine 'mpv.exe'),(Join-Path $engine 'd3dcompiler_43.dll') -Destination (Join-Path $payload 'media')
+$bdjPayload = Join-Path $payload 'media\bdj'
+New-Item -ItemType Directory -Force -Path $bdjPayload | Out-Null
+foreach ($jar in @('libbluray-j2se-1.5.0.jar','libbluray-awt-j2se-1.5.0.jar')) {
+    Copy-Item -LiteralPath (Join-Path $bdj "usr\share\java\$jar") -Destination $bdjPayload
+}
 foreach ($name in @('Start-PC.ps1','PC-Launcher.ps1','Media-Runtime.ps1','PC-Download.ps1','Repair-PCPreparation.ps1')) { Copy-Item -LiteralPath (Join-Path $repo "tools\$name") -Destination (Join-Path $payload 'tools') }
 foreach ($name in @('run.py','requirements.txt','config.default.json')) { Copy-Item -LiteralPath (Join-Path $repo "server\$name") -Destination (Join-Path $payload 'server') }
 $defaults = Get-Content -LiteralPath (Join-Path $payload 'server\config.default.json') -Raw | ConvertFrom-Json
@@ -67,6 +81,7 @@ Get-ChildItem -LiteralPath $source -File -Recurse | Where-Object { $_.Extension 
 
 $licenseDir = Join-Path $payload 'licenses'
 New-Item -ItemType Directory -Force -Path $licenseDir | Out-Null
+Copy-Item -LiteralPath (Join-Path $bdj 'usr\share\doc\libbluray-bdj\copyright') -Destination (Join-Path $licenseDir 'libbluray-bdj.txt')
 foreach ($file in @('Copyright','LICENSE.GPL','LICENSE.LGPL')) {
     $cached = Join-Path $deps "mpv-$file.txt"
     if (-not (Test-Path -LiteralPath $cached)) { Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/mpv-player/mpv/36bf3d5290/$file" -OutFile $cached }

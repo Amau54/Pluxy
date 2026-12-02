@@ -1,4 +1,4 @@
-#define AppVersion "1.8.40"
+#define AppVersion "1.8.41"
 [Setup]
 AppId={{42602BFC-1295-4EA4-B419-808A2A4D09C0}
 AppName=Pluxy
@@ -46,8 +46,13 @@ Name: "{group}\Pluxy"; Filename: "{app}\Pluxy.exe"
 Name: "{autodesktop}\Pluxy"; Filename: "{app}\Pluxy.exe"; Tasks: desktopicon
 
 [Run]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Pluxy Onde LAN"" program=""{app}\Pluxy.exe"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Pluxy Onde LAN"" dir=in action=allow program=""{app}\Pluxy.exe"" protocol=UDP localport=47832 remoteip=LocalSubnet profile=private"; Flags: runhidden waituntilterminated
 Filename: "{app}\Pluxy.exe"; Description: "Ouvrir Pluxy"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{app}\Pluxy.exe"; Flags: nowait runasoriginaluser; Check: IsAutomaticUpdate
+
+[UninstallRun]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Pluxy Onde LAN"" program=""{app}\Pluxy.exe"""; Flags: runhidden waituntilterminated; RunOnceId: "OndeFirewall"
 
 [Code]
 function IsAutomaticUpdate(): Boolean;

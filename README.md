@@ -6,7 +6,7 @@
 
 Vos films, séries, photos et musique sur la TV.
 
-**Android 1.7.60 · Windows 1.8.40**
+**Android 1.7.60 · Windows 1.8.41**
 
 [Application Android](https://github.com/Amau54/Pluxy/releases/download/dev-latest/Pluxy-debug.apk)
 · [Application PC](https://github.com/Amau54/Pluxy/releases/download/pc-latest/Pluxy-Setup.exe)
@@ -57,7 +57,21 @@ lecteur Android. Le menu **Contenu du disque** permet de changer de titre ;
 originale. Les pistes audio restent sélectionnables, avec priorité à la langue
 choisie. Le mode compatible adapte le son ; le passthrough forcé le conserve.
 La reprise est mémorisée par titre. Mettez à jour le serveur et le lecteur ensemble.
-Les menus Java du disque ne sont pas reproduits. Les playlists Blu-ray de moins
+Quand le disque fournit un nom et une jaquette, le sélecteur Pluxy les affiche.
+Le format du menu principal (HDMV ou BD-J) est indiqué si l’index du disque le
+déclare. Sur Windows, quand le lecteur est connecté au serveur du même PC
+par localhost, ouvrir un ISO Blu-ray qui déclare un menu lance son menu
+original dans une fenêtre Pluxy. Les flèches et Entrée commandent le disque.
+Sur Android TV, choisissez **Menu original du disque** dans le sélecteur
+Blu-ray. Le serveur PC rend le menu et reçoit les touches de la télécommande.
+Lorsque le disque lance un titre disponible dans Pluxy, le lecteur Android
+reprend le titre et sa position avec la vidéo originale. Les images du menu
+sont relayées sans le son du menu. Les choix de pistes du lecteur restent
+gérés par Pluxy après cette transition. Les titres restent accessibles depuis
+le sélecteur en cas d’incompatibilité.
+Pour le BD-J, le serveur PC doit trouver un Java 64 bits compatible
+(testé avec Java 17). Mettez à jour le serveur PC et l’application Android.
+Les playlists Blu-ray de moins
 de trois minutes et la navigation complète DVD ne sont pas encore prises en charge.
 Dolby Vision et le passthrough dépendent aussi du matériel.
 
@@ -275,6 +289,7 @@ nécessite une réinstallation.
 L’application est dans `client/app`, le serveur Android intégré dans la bibliothèque `client/serverapp`,
 les modules Cast/DLNA dans `client/receiver-*` et le serveur PC dans `server/pluxy`.
 Le lecteur Windows est dans `desktop`. Les scripts de construction et d'installation sont dans `tools`.
+L’application [Pluxy Onde](client/onde/README.md) diffuse l’audio du téléphone vers Google Cast ou vers Pluxy pour Windows sur le réseau local.
 Pour construire son installateur sous Windows : `./tools/Build-PC.ps1`.
 `./tools/Test-PC.ps1` vérifie le paquet et la navigation dans une vidéo de douze minutes.
 

@@ -1,0 +1,229 @@
+package com.pluxy.onde
+
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.util.UUID
+import java.util.concurrent.Semaphore
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+
+/** A short rolling HLS playlist for Cast and a continuous ADTS stream for browsers. */
+internal class LiveStream(address: Inet4Address, private val page: ByteArray) : AutoCloseable {
+    private val server = ServerSocket(0, 12, address)
+    private val path = "/" + UUID.randomUUID().toString() + "/"
+    val url = "http://${address.hostAddress}:${server.localPort}$path"
+    private val clients = mutableSetOf<Socket>()
+    private val workers = ThreadPoolExecutor(0, 12, 15, TimeUnit.SECONDS, SynchronousQueue())
+    private val lock = Object()
+    private val pcmLock = Object()
+    private val pcmSlots = Semaphore(5)
+    private val pcmHistory = arrayOfNulls<ByteArray>(32)
+    private var pcmSequence = 0L
+    private data class Segment(val aac: ByteArray, val mp4: ByteArray)
+    private val segments = LinkedHashMap<Long, Segment>()
+    private var sequence = 0L
+    private val pending = ByteArrayOutputStream()
+    private val frames = ArrayList<ByteArray>(48)
+    @Volatile var ready = false
+        private set
+
+    fun start() = Thread({
+        while (!server.isClosed) {
+            val socket = try { server.accept() } catch (_: java.io.IOException) { break }
+            synchronized(clients) {
+                if (server.isClosed) socket.close() else {
+                    clients.add(socket)
+                    try {
+                        workers.execute {
+                            try { socket.use { handle(it) } } catch (_: java.io.IOException) {
+                                // Receivers routinely close requests when seeking the live edge.
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                            } finally { synchronized(clients) { clients.remove(socket) } }
+                        }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) {
+                        clients.remove(socket)
+                        socket.close()
+                    }
+                }
+            }
+        }
+    }, "Onde HTTP").start()
+
+    fun append(payload: ByteArray) {
+        val size = payload.size + 7
+        // AAC-LC, 48 kHz (index 3), two channels, one raw data block.
+        pending.write(byteArrayOf(-1, 0xf1.toByte(), 0x4c, (0x80 or (size shr 11)).toByte(),
+            (size shr 3).toByte(), ((size shl 5) or 31).toByte(), 0xfc.toByte()))
+        pending.write(payload)
+        frames.add(payload)
+        if (frames.size < 48) return
+        val segment = Segment(pending.toByteArray(), FragmentedAudio.segment(sequence, frames))
+        synchronized(lock) {
+            segments[sequence++] = segment
+            if (segments.size > 12 + MAX_DELAY_SEGMENTS) segments.remove(segments.keys.first())
+            ready = sequence >= 3
+            lock.notifyAll()
+        }
+        pending.reset()
+        frames.clear()
+    }
+
+    fun appendPcm(buffer: ByteBuffer, count: Int) {
+        if (count < 4 || pcmSlots.availablePermits() == 5) return
+        val samples = ByteArray(count - count % 4)
+        val view = buffer.duplicate()
+        view.position(0)
+        view.get(samples)
+        synchronized(pcmLock) {
+            pcmHistory[(pcmSequence++ % pcmHistory.size).toInt()] = samples
+            pcmLock.notifyAll()
+        }
+    }
+
+    private fun continuousPcm(out: OutputStream) {
+        var next = synchronized(pcmLock) { pcmSequence }
+        while (!server.isClosed) {
+            val chunk = synchronized(pcmLock) {
+                while (next >= pcmSequence && !server.isClosed) pcmLock.wait()
+                if (server.isClosed) return
+                if (next < pcmSequence - pcmHistory.size) next = pcmSequence - 1
+                checkNotNull(pcmHistory[(next++ % pcmHistory.size).toInt()])
+            }
+            out.write(chunk)
+            out.flush()
+        }
+    }
+
+    private fun handle(socket: Socket) {
+        socket.soTimeout = 4000
+        val input = socket.getInputStream().buffered()
+        val header = ByteArrayOutputStream()
+        var suffix = 0
+        while (header.size() < 8192) {
+            val ch = input.read()
+            if (ch < 0) return
+            header.write(ch)
+            suffix = (suffix shl 8) or ch
+            if (suffix == 0x0d0a0d0a) break
+        }
+        if (suffix != 0x0d0a0d0a) return
+        val request = header.toString("US-ASCII").substringBefore("\r\n").split(' ')
+        val method = request.firstOrNull()
+        val requestTarget = request.getOrNull(1).orEmpty()
+        val target = requestTarget.substringBefore('?')
+        val delay = requestTarget.substringAfter("?delay=", "").toIntOrNull()?.coerceIn(0, MAX_DELAY_SEGMENTS) ?: 0
+        val delayQuery = if (delay == 0) "" else "?delay=$delay"
+        val out = socket.getOutputStream().buffered()
+        fun reply(status: String, type: String, body: ByteArray = byteArrayOf(), continuous: Boolean = false) {
+            val length = if (continuous) "" else "Content-Length: ${body.size}\r\n"
+            out.write(("HTTP/1.1 $status\r\nContent-Type: $type\r\n${length}Connection: close\r\n" +
+                "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\n" +
+                "Access-Control-Allow-Headers: Range, Content-Type\r\n" +
+                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nCache-Control: no-store\r\n\r\n").toByteArray())
+            if (method != "HEAD") out.write(body)
+            out.flush()
+        }
+        if (!target.startsWith(path)) { reply("404 Not Found", "text/plain"); return }
+        if (method == "OPTIONS") { reply("204 No Content", "text/plain"); return }
+        if (method !in setOf("GET", "HEAD")) { reply("405 Method Not Allowed", "text/plain"); return }
+        val resource = target.removePrefix(path)
+        when (resource) {
+            "" -> reply("200 OK", "text/html; charset=utf-8", page)
+            "live.pcm" -> {
+                if (method == "HEAD") {
+                    reply("200 OK", "application/octet-stream", continuous = true)
+                } else if (!pcmSlots.tryAcquire()) {
+                    reply("503 Service Unavailable", "text/plain")
+                } else {
+                    try {
+                        socket.tcpNoDelay = true
+                        reply("200 OK", "application/octet-stream", continuous = true)
+                        continuousPcm(out)
+                    } finally {
+                        pcmSlots.release()
+                    }
+                }
+            }
+            "live.aac" -> {
+                reply("200 OK", "audio/aac", continuous = true)
+                if (method == "GET") continuousAudio(out)
+            }
+            "cast.m3u8" -> reply("200 OK", PLAYLIST_TYPE,
+                ("#EXTM3U\n#EXT-X-VERSION:7\n" +
+                    "#EXT-X-STREAM-INF:BANDWIDTH=220000,CODECS=\"mp4a.40.2\"\ncast-audio.m3u8$delayQuery\n").toByteArray())
+            "init.mp4" -> reply("200 OK", "audio/mp4", FragmentedAudio.initialization)
+            "live.m3u8", "cast-audio.m3u8" -> {
+                val fragmented = resource == "cast-audio.m3u8"
+                val extension = if (fragmented) "m4s" else "aac"
+                val playlist = synchronized(lock) {
+                    val availableDelay = minOf(delay, (segments.size - 3).coerceAtLeast(0))
+                    val ids = segments.keys.toList().dropLast(availableDelay).takeLast(6)
+                    buildString {
+                        append("#EXTM3U\n#EXT-X-VERSION:${if (fragmented) 7 else 3}\n#EXT-X-TARGETDURATION:1\n")
+                        append("#EXT-X-MEDIA-SEQUENCE:${ids.firstOrNull() ?: 0}\n")
+                        if (fragmented) append("#EXT-X-MAP:URI=\"init.mp4\"\n")
+                        for (id in ids) append("#EXTINF:1.024,\n$id.$extension\n")
+                    }
+                }
+                reply("200 OK", PLAYLIST_TYPE, playlist.toByteArray())
+            }
+            else -> {
+                val id = resource.substringBefore('.').toLongOrNull()
+                val segment = synchronized(lock) { segments[id] }
+                when {
+                    id == null || segment == null -> reply("404 Not Found", "text/plain")
+                    resource == "$id.aac" -> reply("200 OK", "audio/aac", timestampTag(id) + segment.aac)
+                    resource == "$id.m4s" -> reply("200 OK", "audio/mp4", segment.mp4)
+                    else -> reply("404 Not Found", "text/plain")
+                }
+            }
+        }
+    }
+
+    private fun continuousAudio(out: OutputStream) {
+        var next = synchronized(lock) { (sequence - 1).coerceAtLeast(0) }
+        while (!server.isClosed) {
+            val bytes = synchronized(lock) {
+                while (next >= sequence && !server.isClosed) lock.wait()
+                if (server.isClosed) return
+                next = maxOf(next, segments.keys.first())
+                segments.getValue(next++).aac
+            }
+            out.write(bytes)
+            out.flush()
+        }
+    }
+
+    // HLS packed audio carries a 33-bit MPEG timestamp in an ID3 PRIV frame.
+    private fun timestampTag(id: Long): ByteArray {
+        val owner = "com.apple.streaming.transportStreamTimestamp".toByteArray()
+        val size = owner.size + 9
+        val bytes = ByteArrayOutputStream()
+        DataOutputStream(bytes).use {
+            it.writeBytes("ID3"); it.write(byteArrayOf(3, 0, 0, 0, 0, 0, (size + 10).toByte()))
+            it.writeBytes("PRIV"); it.writeInt(size); it.writeShort(0)
+            it.write(owner); it.writeByte(0); it.writeLong((id * 92160L) and 0x1ffffffffL)
+        }
+        return bytes.toByteArray()
+    }
+
+    override fun close() {
+        server.close()
+        synchronized(lock) { lock.notifyAll() }
+        synchronized(pcmLock) { pcmLock.notifyAll() }
+        synchronized(clients) { clients.forEach { runCatching { it.close() } } }
+        workers.shutdownNow()
+    }
+
+    companion object {
+        const val MAX_DELAY_SEGMENTS = 8
+        const val PLAYLIST_TYPE = "application/vnd.apple.mpegurl"
+    }
+}

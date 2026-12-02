@@ -36,6 +36,17 @@ namespace Pluxy {
             if(!Regex.IsMatch(id ?? "", "^[A-Za-z0-9_-]{1,128}$")) throw new ArgumentException("Média invalide.");
             return Uri.EscapeDataString(id);
         }
+        public async Task<string> FindLocalDiscMenu(string id) {
+            var server=Server;
+            if(!new Uri(server).IsLoopback) return null;
+            var response=await Get(server,"/api/discs/"+ItemPath(id)+"/local-menu",optionalDiscMenu:true);
+            if(response==null) return null;
+            var disc=Native.Object(response);
+            var path=Native.Text(disc,"path");
+            if(!Path.IsPathRooted(path) || !String.Equals(Path.GetExtension(path),".iso",StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
+                return null;
+            return path;
+        }
         public async Task<byte[]> SeekPreview(string server,string id,long second,CancellationToken cancellation) {
             using(var timeout=CancellationTokenSource.CreateLinkedTokenSource(cancellation)) {
                 timeout.CancelAfter(2000);
@@ -55,10 +66,11 @@ namespace Pluxy {
                 }
             }
         }
-        private async Task<object> Get(string server, string path) {
+        private async Task<object> Get(string server, string path, bool optionalDiscMenu=false) {
             using(var request=new HttpRequestMessage(HttpMethod.Get,server+path)) {
             request.Headers.Add("X-Pluxy-Profile",ProfileId);
             using(var response = await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead)) {
+                if(optionalDiscMenu && ((int)response.StatusCode==404 || (int)response.StatusCode==422)) return null;
                 if(!response.IsSuccessStatusCode) throw new IOException("Le serveur ne répond pas correctement (" + (int)response.StatusCode + ").");
                 const int limit=16*1024*1024;
                 if(response.Content.Headers.ContentLength>limit) throw new IOException("Réponse trop volumineuse.");
@@ -86,8 +98,8 @@ namespace Pluxy {
             object profiles;
             return runtime.TryGetValue("conversion_profiles",out profiles)?profiles as object[] ?? new object[0]:new object[0];
         }
-        internal static UdpClient DiscoverySocket() {
-            var udp=new UdpClient(0);
+        internal static UdpClient DiscoverySocket(int port=0) {
+            var udp=new UdpClient(port);
             try {
                 // Unrelated closed UDP ports must not abort discovery on Windows.
                 udp.Client.IOControl(unchecked((int)0x9800000C),new byte[4],null);
