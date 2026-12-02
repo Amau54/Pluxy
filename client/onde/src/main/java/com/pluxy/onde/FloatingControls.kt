@@ -36,7 +36,19 @@ internal class FloatingControls(
     private var displayed = emptyList<Pair<String, String>>()
     private val rows = linkedMapOf<String, VolumeRow>()
     private val mint = 0xffb6f2cf.toInt()
-    private var position: Point? = null
+    private val options = context.getSharedPreferences("onde_options", Context.MODE_PRIVATE)
+    private var anchor: Point? = if (options.contains(POSITION_X) && options.contains(POSITION_Y))
+        Point(options.getInt(POSITION_X, 0), options.getInt(POSITION_Y, 0)) else null
+
+    private fun bubblePosition(): Point {
+        val screen = screenSize()
+        return anchor ?: Point(screen.x - dp(72), screen.y / 2)
+    }
+
+    private fun savePosition() {
+        val point = anchor ?: return
+        options.edit().putInt(POSITION_X, point.x).putInt(POSITION_Y, point.y).apply()
+    }
 
     fun update(percent: Int, sources: () -> List<Output>) {
         if (!enabled(context) || !Settings.canDrawOverlays(context)) {
@@ -94,7 +106,7 @@ internal class FloatingControls(
     @Suppress("DEPRECATION")
     private fun screenSize() = Point().also { windows.defaultDisplay.getSize(it) }
 
-    private fun move(panel: LinearLayout, x: Int, y: Int) {
+    private fun move(panel: LinearLayout, x: Int, y: Int, fromDrag: Boolean = false) {
         if (root !== panel) return
         val screen = screenSize()
         val params = panel.layoutParams as WindowManager.LayoutParams
@@ -105,7 +117,7 @@ internal class FloatingControls(
             params.y = nextY
             windows.updateViewLayout(panel, params)
         }
-        position = Point(nextX, nextY)
+        if (fromDrag) anchor = Point(nextX, nextY)
     }
 
     private fun makeDraggable(handle: View, panel: LinearLayout) {
@@ -130,14 +142,17 @@ internal class FloatingControls(
                     if (dragged || kotlin.math.abs(dx) > threshold || kotlin.math.abs(dy) > threshold) {
                         dragged = true
                         view.isPressed = false
-                        move(panel, origin.x + dx, origin.y + dy)
+                        move(panel, origin.x + dx, origin.y + dy, fromDrag = true)
                     }
                 }
                 MotionEvent.ACTION_UP -> {
                     view.isPressed = false
-                    if (!dragged) view.performClick()
+                    if (dragged) savePosition() else view.performClick()
                 }
-                MotionEvent.ACTION_CANCEL -> view.isPressed = false
+                MotionEvent.ACTION_CANCEL -> {
+                    view.isPressed = false
+                    if (dragged) savePosition()
+                }
             }
             true
         }
@@ -150,16 +165,17 @@ internal class FloatingControls(
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.LEFT
-            val screen = screenSize()
-            x = position?.x ?: (screen.x - dp(72))
-            y = position?.y ?: screen.y / 2
+            val point = bubblePosition()
+            x = point.x
+            y = point.y
         }
         render(panel, expanded = false)
         try {
             windows.addView(panel, params)
             root = panel
             panel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                move(panel, params.x, params.y)
+                val point = bubblePosition()
+                move(panel, point.x, point.y)
             }
         } catch (_: WindowManager.BadTokenException) {
             // Permission may change between the check and addView.
@@ -226,6 +242,8 @@ internal class FloatingControls(
         const val CAST_TINT = 0xffffc08b.toInt()
         const val BLUETOOTH_TINT = 0xffd5c7f5.toInt()
         const val PC_TINT = 0xffa9dceb.toInt()
+        private const val POSITION_X = "floating_x"
+        private const val POSITION_Y = "floating_y"
         private const val KEY = "floating_controls"
         fun enabled(context: Context) = context.getSharedPreferences("onde_options", Context.MODE_PRIVATE)
             .getBoolean(KEY, false)
