@@ -4,13 +4,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.PixelFormat
+import android.graphics.Point
 import android.graphics.drawable.GradientDrawable
 import android.provider.Settings
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.SeekBar
+import android.widget.ScrollView
 import android.widget.TextView
 
 internal class FloatingControls(
@@ -20,20 +25,122 @@ internal class FloatingControls(
 ) : AutoCloseable {
     private val windows = context.getSystemService(WindowManager::class.java)
     private var root: LinearLayout? = null
-    private var slider: SeekBar? = null
-    private var volumeText: TextView? = null
-    private var volume = 100
-    private val mint = 0xffb6f2cf.toInt()
+    data class Output(
+        val id: String, val name: String, val tint: Int, val percent: Int,
+        val available: Boolean = true, val change: (Int) -> Unit,
+    )
 
-    fun update(percent: Int) {
+    private data class VolumeRow(val label: TextView, val bar: SeekBar)
+    private var outputList: LinearLayout? = null
+    private var outputs = emptyMap<String, Output>()
+    private var displayed = emptyList<Pair<String, String>>()
+    private val rows = linkedMapOf<String, VolumeRow>()
+    private val mint = 0xffb6f2cf.toInt()
+    private var position: Point? = null
+
+    fun update(percent: Int, sources: () -> List<Output>) {
         if (!enabled(context) || !Settings.canDrawOverlays(context)) {
             close()
             return
         }
-        volume = percent
         if (root == null) attach()
-        slider?.let { if (!it.isPressed) it.progress = volume }
-        volumeText?.text = "Volume général · $volume %"
+        val list = outputList ?: return
+        val available = listOf(Output("general", "Volume général", mint, percent, change = onVolume)) + sources()
+        outputs = available.associateBy { it.id }
+        val keys = available.map { it.id to it.name }
+        if (keys != displayed) {
+            displayed = keys
+            list.removeAllViews()
+            rows.clear()
+            for (output in available) rows[output.id] = addVolumeRow(list, output)
+        }
+        for (output in available) {
+            val row = rows.getValue(output.id)
+            row.bar.isEnabled = output.available
+            if (!row.bar.isPressed) {
+                row.bar.progress = output.percent
+                row.label.text = "${output.name} · ${output.percent} %"
+            }
+        }
+    }
+
+    private fun addVolumeRow(list: LinearLayout, output: Output): VolumeRow {
+        val label = TextView(context).apply {
+            setTextColor(output.tint)
+            setPadding(dp(12), dp(10), dp(12), 0)
+        }
+        val bar = SeekBar(context).apply {
+            max = 100
+            keyProgressIncrement = 5
+            progressTintList = ColorStateList.valueOf(output.tint)
+            thumbTintList = progressTintList
+            contentDescription = "Volume · ${output.name}"
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onStartTrackingTouch(bar: SeekBar) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar) = Unit
+                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        label.text = "${output.name} · $value %"
+                        outputs[output.id]?.change?.invoke(value)
+                    }
+                }
+            })
+        }
+        list.addView(label, -1, -2)
+        list.addView(bar, -1, dp(48))
+        return VolumeRow(label, bar)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun screenSize() = Point().also { windows.defaultDisplay.getSize(it) }
+
+    private fun move(panel: LinearLayout, x: Int, y: Int) {
+        if (root !== panel) return
+        val screen = screenSize()
+        val params = panel.layoutParams as WindowManager.LayoutParams
+        val nextX = x.coerceIn(0, (screen.x - panel.width).coerceAtLeast(0))
+        val nextY = y.coerceIn(0, (screen.y - panel.height).coerceAtLeast(0))
+        if (params.x != nextX || params.y != nextY) {
+            params.x = nextX
+            params.y = nextY
+            windows.updateViewLayout(panel, params)
+        }
+        position = Point(nextX, nextY)
+    }
+
+    private fun makeDraggable(handle: View, panel: LinearLayout) {
+        val threshold = ViewConfiguration.get(context).scaledTouchSlop
+        var downX = 0f
+        var downY = 0f
+        var origin = Point()
+        var dragged = false
+        handle.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    val params = panel.layoutParams as WindowManager.LayoutParams
+                    origin = Point(params.x, params.y)
+                    dragged = false
+                    view.isPressed = true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downX).toInt()
+                    val dy = (event.rawY - downY).toInt()
+                    if (dragged || kotlin.math.abs(dx) > threshold || kotlin.math.abs(dy) > threshold) {
+                        dragged = true
+                        view.isPressed = false
+                        move(panel, origin.x + dx, origin.y + dy)
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    view.isPressed = false
+                    if (!dragged) view.performClick()
+                }
+                MotionEvent.ACTION_CANCEL -> view.isPressed = false
+            }
+            true
+        }
     }
 
     private fun attach() {
@@ -42,13 +149,18 @@ internal class FloatingControls(
             -2, -2, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            x = dp(12)
+            gravity = Gravity.TOP or Gravity.LEFT
+            val screen = screenSize()
+            x = position?.x ?: (screen.x - dp(72))
+            y = position?.y ?: screen.y / 2
         }
         render(panel, expanded = false)
         try {
             windows.addView(panel, params)
             root = panel
+            panel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                move(panel, params.x, params.y)
+            }
         } catch (_: WindowManager.BadTokenException) {
             // Permission may change between the check and addView.
         } catch (_: SecurityException) {
@@ -58,8 +170,9 @@ internal class FloatingControls(
 
     private fun render(panel: LinearLayout, expanded: Boolean) {
         panel.removeAllViews()
-        slider = null
-        volumeText = null
+        outputList = null
+        displayed = emptyList()
+        rows.clear()
         panel.setPadding(dp(6), dp(6), dp(6), dp(6))
         panel.background = GradientDrawable().apply {
             setColor(0xff192a24.toInt())
@@ -70,32 +183,18 @@ internal class FloatingControls(
             contentDescription = if (expanded) "Réduire le menu flottant" else "Ouvrir les commandes Pluxy Onde"
         }
         panel.addView(toggle, dp(if (expanded) 224 else 48), dp(48))
+        makeDraggable(toggle, panel)
         if (!expanded) return
-        volumeText = TextView(context).apply {
-            text = "Volume général · $volume %"
-            setTextColor(mint)
-            setPadding(dp(12), dp(6), dp(12), 0)
-            panel.addView(this)
+        val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        outputList = list
+        val scroll = object : ScrollView(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val maxHeight = minOf(dp(308), (screenSize().y - dp(172)).coerceAtLeast(dp(48)))
+                super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST))
+            }
         }
-        slider = SeekBar(context).apply {
-            max = 100
-            progress = volume
-            keyProgressIncrement = 5
-            progressTintList = ColorStateList.valueOf(mint)
-            thumbTintList = progressTintList
-            contentDescription = "Volume général du direct"
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onStartTrackingTouch(bar: SeekBar) = Unit
-                override fun onStopTrackingTouch(bar: SeekBar) = Unit
-                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
-                    if (fromUser) {
-                        volumeText?.text = "Volume général · $value %"
-                        onVolume(value)
-                    }
-                }
-            })
-            panel.addView(this, -1, dp(48))
-        }
+        scroll.addView(list)
+        panel.addView(scroll, -1, -2)
         panel.addView(button("Ouvrir la diffusion") {
             render(panel, expanded = false)
             context.startActivity(Intent(context, Studio::class.java)
@@ -118,11 +217,15 @@ internal class FloatingControls(
     override fun close() {
         root?.let(windows::removeViewImmediate)
         root = null
-        slider = null
-        volumeText = null
+        outputList = null
+        displayed = emptyList()
+        rows.clear()
     }
 
     companion object {
+        const val CAST_TINT = 0xffffc08b.toInt()
+        const val BLUETOOTH_TINT = 0xffd5c7f5.toInt()
+        const val PC_TINT = 0xffa9dceb.toInt()
         private const val KEY = "floating_controls"
         fun enabled(context: Context) = context.getSharedPreferences("onde_options", Context.MODE_PRIVATE)
             .getBoolean(KEY, false)

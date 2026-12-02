@@ -44,6 +44,8 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray, pr
     private val pcmReceivers = ConcurrentHashMap<Socket, String>()
     private val calibration = AtomicReference<TestEmission?>()
 
+    val pcNames = ConcurrentHashMap<String, String>()
+
     fun activePcIds() = pcmReceivers.values.toSet()
 
     fun requestTone(pcId: String?): TestEmission =

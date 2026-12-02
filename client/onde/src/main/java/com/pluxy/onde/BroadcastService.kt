@@ -46,8 +46,8 @@ class BroadcastService : Service() {
 
         internal fun calibrationStream() = activeStream
 
-        internal fun allowPcVolume(stream: String, id: String) {
-            activeStream?.takeIf { it.url == stream }?.allowVolume(id)
+        internal fun allowPcVolume(stream: String, id: String, name: String) {
+            activeStream?.takeIf { it.url == stream }?.let { it.pcNames[id] = name; it.allowVolume(id) }
         }
 
         @Volatile internal var wifiListeners = emptyList<LiveStream.Listener>()
@@ -80,6 +80,34 @@ class BroadcastService : Service() {
         FloatingControls(this, onVolume = { handleMediaAction(SET_VOLUME, it) }, onStop = { stopSelf() })
     }
 
+    private fun floatingOutputs(source: LiveStream) = buildList {
+        castVolumePercent?.let { percent ->
+            val device = castContext?.sessionManager?.currentCastSession?.castDevice
+            add(FloatingControls.Output("cast", device?.friendlyName ?: "Google Cast", FloatingControls.CAST_TINT, percent) {
+                cast.setReceiverVolume(it)
+                refreshCastVolume()
+            })
+        }
+        castGroup?.members?.forEach { member ->
+            add(FloatingControls.Output("cast:${member.id}", member.name, FloatingControls.CAST_TINT,
+                member.percent, member.available) { groupMixer.setMemberVolume(member.id, it) })
+        }
+        val bluetooth = audioManager.bluetoothMediaOutputs()
+        if (bluetooth.isNotEmpty()) {
+            val name = bluetooth.joinToString(" · ") { it.productName.toString() }
+            add(FloatingControls.Output("bluetooth", name, FloatingControls.BLUETOOTH_TINT,
+                if (localAudioMuted) 0 else levels.get("bluetooth"), bluetoothEnabled) {
+                levels.set("bluetooth", it)
+                updateBluetoothVolume()
+            })
+        }
+        val pcs = source.activePcIds().sortedBy { source.pcNames[it] ?: it }
+        pcs.forEachIndexed { index, id ->
+            add(FloatingControls.Output("pc:$id", source.pcNames[id] ?: "PC Wi-Fi ${index + 1}",
+                FloatingControls.PC_TINT, levels.get(id)) { levels.set(id, it) })
+        }
+    }
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() { stopSelf() }
     }
@@ -105,7 +133,7 @@ class BroadcastService : Service() {
                 refreshCastVolume()
             }
             refreshNotification()
-            floatingControls.update(gainPercent)
+            floatingControls.update(gainPercent) { floatingOutputs(source) }
             main.postDelayed(this, 500)
         }
     }

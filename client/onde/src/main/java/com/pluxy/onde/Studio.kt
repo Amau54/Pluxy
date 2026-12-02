@@ -591,7 +591,7 @@ class Studio : AppCompatActivity() {
     }
 
     private fun sendPc(pc: PcDiscovery.Player, url: String): String {
-        if (pc.signedOffers) BroadcastService.allowPcVolume(url, pc.id)
+        if (pc.signedOffers) BroadcastService.allowPcVolume(url, pc.id, pc.name)
         return pcDiscovery.offer(pc, url)
     }
 
@@ -722,9 +722,9 @@ class Studio : AppCompatActivity() {
         return row
     }
 
-    private val castTint = 0xffffc08b.toInt()
-    private val bluetoothTint = 0xffd5c7f5.toInt()
-    private val pcTint = 0xffa9dceb.toInt()
+    private val castTint = FloatingControls.CAST_TINT
+    private val bluetoothTint = FloatingControls.BLUETOOTH_TINT
+    private val pcTint = FloatingControls.PC_TINT
     private val phoneTint = 0xffe6cc9d.toInt()
 
     private fun showMixer() {
