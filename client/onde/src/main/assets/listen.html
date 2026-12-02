@@ -71,6 +71,7 @@ const remoteSync = pc && 'sync/' + pc;
 const STREAM_RATE = 48000, BUFFER = 0.1, MAX_DELAY = 60;
 let current = null, muted = false, writingVolume = false, remoteAvailable = false, editedVolume = 0;
 let context, audioSource;
+let syncEdited = 0;
 const limit = (value, min, max) => Math.min(max, Math.max(min, value));
 function saved(key, fallback) {
   try {
@@ -171,7 +172,7 @@ async function start() {
 }
 
 async function playPcm(session) {
-  const response = await fetch('live.pcm', {signal:session.abort.signal,cache:'no-store'});
+  const response = await fetch(pc ? 'live.pcm?pc=' + pc : 'live.pcm', {signal:session.abort.signal,cache:'no-store'});
   if (!response.ok || !response.body) throw new Error('PCM unavailable');
   const reader = response.body.getReader();
   const packet = new Uint8Array(4096);
@@ -238,20 +239,20 @@ function applySync() {
 }
 
 function commitSync() {
+  syncEdited = Date.now();
   remember('ondeSync', sync.value);
   if (remoteSync) fetch(remoteSync + '?value=' + sync.value, {method:'POST', cache:'no-store'}).catch(() => {});
   applySync();
 }
 async function loadSync() {
-  if (!remoteSync) return;
+  if (!remoteSync || Date.now() - syncEdited < 1200) return;
   const previous = sync.value;
   try {
     const response = await fetch(remoteSync, {cache:'no-store'});
     if (response.status !== 200 || sync.value !== previous) return;
     const value = Number(await response.text());
     if (!Number.isInteger(value) || value < -75 || value > 60000 || sync.value !== previous) return;
-    sync.value = value;
-    applySync();
+    if (Number(sync.value) !== value) { sync.value = value; applySync(); }
   } catch {}
 }
 
@@ -274,7 +275,7 @@ mute.addEventListener('click', () => {
 });
 volume.addEventListener('input', () => { editedVolume = Date.now(); muted = false; update(); });
 volume.addEventListener('change', writeVolume);
-sync.addEventListener('input', update);
+sync.addEventListener('input', () => { syncEdited = Date.now(); update(); });
 sync.addEventListener('change', commitSync);
 document.querySelectorAll('[data-step]').forEach(button => button.addEventListener('click', () => {
   const step = Number(button.dataset.step);
@@ -292,6 +293,7 @@ if (remote) {
 }
 update();
 void loadSync();
+if (remoteSync) setInterval(loadSync, 1500);
 if (fragment.get('auto') === '1') start();
 </script>
 </html>

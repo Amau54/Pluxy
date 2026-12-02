@@ -7,12 +7,14 @@ import java.net.Inet4Address
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /** A short rolling HLS playlist for Cast and a continuous ADTS stream for browsers. */
 internal class LiveStream(address: Inet4Address, private val page: ByteArray, private val levels: OutputLevels) : AutoCloseable {
@@ -37,7 +39,22 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray, pr
     private val lock = Object()
     private val pcmLock = Object()
     private val pcmSlots = Semaphore(5)
-    private val pcmHistory = arrayOfNulls<ByteArray>(32)
+    private data class PcmBlock(val bytes: ByteArray, val time: Long)
+    private val pcmHistory = arrayOfNulls<PcmBlock>(32)
+    private val pcmReceivers = ConcurrentHashMap<Socket, String>()
+    private val calibration = AtomicReference<TestEmission?>()
+
+    fun activePcIds() = pcmReceivers.values.toSet()
+
+    fun requestTone(pcId: String?): TestEmission =
+        TestEmission(pcId).also { check(calibration.compareAndSet(null, it)) }
+
+    fun cancelTone() { calibration.getAndSet(null)?.sentAt?.cancel() }
+
+    fun castTone(buffer: ByteBuffer, bytes: Int, time: Long) {
+        val current = calibration.get()?.takeIf { it.pcId == null } ?: return
+        if (current.fill(buffer, bytes, time)) calibration.compareAndSet(current, null)
+    }
     private var pcmSequence = 0L
     private data class Segment(val aac: ByteArray, val mp4: ByteArray)
     private val segments = LinkedHashMap<Long, Segment>()
@@ -92,19 +109,19 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray, pr
         frames.clear()
     }
 
-    fun appendPcm(buffer: ByteBuffer, count: Int) {
+    fun appendPcm(buffer: ByteBuffer, count: Int, time: Long) {
         if (count < 4 || pcmSlots.availablePermits() == 5) return
         val samples = ByteArray(count - count % 4)
         val view = buffer.duplicate()
         view.position(0)
         view.get(samples)
         synchronized(pcmLock) {
-            pcmHistory[(pcmSequence++ % pcmHistory.size).toInt()] = samples
+            pcmHistory[(pcmSequence++ % pcmHistory.size).toInt()] = PcmBlock(samples, time)
             pcmLock.notifyAll()
         }
     }
 
-    private fun continuousPcm(out: OutputStream) {
+    private fun continuousPcm(out: OutputStream, pcId: String?) {
         var next = synchronized(pcmLock) { pcmSequence }
         while (!server.isClosed) {
             val chunk = synchronized(pcmLock) {
@@ -113,7 +130,12 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray, pr
                 if (next < pcmSequence - pcmHistory.size) next = pcmSequence - 1
                 checkNotNull(pcmHistory[(next++ % pcmHistory.size).toInt()])
             }
-            out.write(chunk)
+            val current = calibration.get()?.takeIf { pcId != null && it.pcId == pcId }
+            val audio = if (current == null) chunk.bytes else chunk.bytes.copyOf().also { copy ->
+                val buffer = ByteBuffer.wrap(copy).order(ByteOrder.LITTLE_ENDIAN)
+                if (current.fill(buffer, copy.size, chunk.time)) calibration.compareAndSet(current, null)
+            }
+            out.write(audio)
             out.flush()
         }
     }
@@ -208,8 +230,11 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray, pr
                         socket.tcpNoDelay = true
                         reply("200 OK", "application/octet-stream", continuous = true)
                         noteBrowser()
-                        continuousPcm(out)
+                        val pcId = requestTarget.substringAfter("?pc=", "").takeIf { it in authorizedVolumeReceivers }
+                        if (pcId != null) pcmReceivers[socket] = pcId
+                        continuousPcm(out, pcId)
                     } finally {
+                        pcmReceivers.remove(socket)
                         pcmSlots.release()
                     }
                 }
@@ -278,6 +303,7 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray, pr
     }
 
     override fun close() {
+        cancelTone()
         server.close()
         synchronized(lock) { lock.notifyAll() }
         synchronized(pcmLock) { pcmLock.notifyAll() }

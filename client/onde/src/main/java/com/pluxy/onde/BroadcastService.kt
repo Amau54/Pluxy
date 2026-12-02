@@ -43,6 +43,8 @@ class BroadcastService : Service() {
         @Volatile var url = ""; private set
         @Volatile private var activeStream: LiveStream? = null
 
+        internal fun calibrationStream() = activeStream
+
         internal fun allowPcVolume(stream: String, id: String) {
             activeStream?.takeIf { it.url == stream }?.allowVolume(id)
         }

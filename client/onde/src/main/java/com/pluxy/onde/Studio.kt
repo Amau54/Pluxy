@@ -78,6 +78,7 @@ class Studio : AppCompatActivity() {
     private lateinit var favoriteRows: LinearLayout
     private var pendingFavorite: Favorite? = null
     private var favoriteJob: Job? = null
+    private var calibrationJob: Job? = null
     private var awaitingConsent = false
     private var captureDeadline = 0L
     private val mediaRouter by lazy { MediaRouter.getInstance(this) }
@@ -757,9 +758,123 @@ class Studio : AppCompatActivity() {
         dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
     }
 
+    private fun showCalibration() {
+        val stream = BroadcastService.calibrationStream() ?: return
+        val audio = getSystemService(AudioManager::class.java)
+        val targets = buildList {
+            if (BroadcastService.casting.startsWith("Lecture sur ")) selectedCast()?.let {
+                add(AcousticCalibration.Target(it.name, AcousticCalibration.Kind.CAST))
+            }
+            if (!BroadcastService.localAudioMuted) audio.bluetoothMediaOutputs().firstOrNull()?.let {
+                add(AcousticCalibration.Target(it.productName.toString(), AcousticCalibration.Kind.BLUETOOTH, device = it))
+            }
+            val names = pcPlayers.associate { it.id to it.name }
+            val saved = pcPreferences.all.mapValues { it.value.toString() }
+            stream.activePcIds().sortedBy { names[it] ?: saved[it] ?: it }.forEach { id ->
+                add(AcousticCalibration.Target(names[id] ?: saved[id] ?: "PC Wi-Fi",
+                    AcousticCalibration.Kind.PC, id, outputLevels.delay(id) ?: 0))
+            }
+        }
+        val body = column().apply { setPadding(dp(18), dp(8), dp(18), dp(8)) }
+        val status = label(if (targets.isEmpty()) "Connectez une sortie et lancez la lecture du direct."
+            else "Mettez la musique en pause et placez le téléphone à votre point d’écoute.", 15, muted).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        body.addView(status)
+        gap(body, 12)
+        val rows = column()
+        body.addView(rows)
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = targets.size * 2
+            visibility = View.GONE
+            progressTintList = ColorStateList.valueOf(accent)
+            contentDescription = "Progression de la calibration"
+        }
+        body.addView(progress, -1, dp(8))
+        val kinds = mapOf(AcousticCalibration.Kind.CAST to "Cast",
+            AcousticCalibration.Kind.BLUETOOTH to "Bluetooth", AcousticCalibration.Kind.PC to "Ordinateur")
+        for (target in targets) {
+            rows.addView(deviceRow(kinds.getValue(target.kind), target.name, "Prêt pour le test"))
+            gap(rows, 8)
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("Calibration au micro")
+            .setView(ScrollView(this).apply { addView(body) })
+            .setNegativeButton("Fermer", null)
+            .setPositiveButton("Lancer les tests", null).create()
+        dialog.setOnDismissListener { calibrationJob?.cancel() }
+        dialog.show()
+        dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
+        val action = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        action.isEnabled = targets.isNotEmpty()
+        action.setOnClickListener {
+            if (BroadcastService.calibrationStream() !== stream) return@setOnClickListener
+            action.isEnabled = false
+            progress.progress = 0
+            progress.visibility = View.VISIBLE
+            status.text = "Micro actif · sons tests en cours"
+            calibrationJob = lifecycleScope.launch {
+                try {
+                    val results = AcousticCalibration(this@Studio, stream).measure(targets) { index, test, name ->
+                        handler.post {
+                            if (dialog.isShowing) {
+                                status.text = "Micro actif · $name · test $test/2"
+                                progress.progress = index * 2 + test - 1
+                            }
+                        }
+                    }
+                    val reference = results.firstOrNull { it.latency != null }
+                    progress.progress = progress.max
+                    rows.removeAllViews()
+                    status.text = reference?.let { "Référence · ${it.target.name}" }
+                        ?: "Mesures incertaines. Rapprochez le téléphone et réessayez."
+                    for (result in results) {
+                        val delta = result.latency?.let { value -> reference?.latency?.let { value - it } }
+                        val detail = when {
+                            result.latency == null -> "Son test non confirmé"
+                            result === reference -> "${result.latency} ms · référence"
+                            result.correction != null -> "${result.latency} ms · réglage proposé ${signedMs(result.correction)}"
+                            abs(delta ?: 0) <= 35 -> "${result.latency} ms · aligné"
+                            else -> "${result.latency} ms · écart ${signedMs(delta ?: 0)} non compensable"
+                        }
+                        rows.addView(deviceRow(kinds.getValue(result.target.kind), result.target.name, detail))
+                        gap(rows, 8)
+                    }
+                    val corrections = results.filter { it.correction != null && it.target.id != null }
+                    if (corrections.isEmpty()) {
+                        action.text = "Recommencer"
+                        action.isEnabled = true
+                    } else {
+                        action.text = "Appliquer"
+                        action.isEnabled = true
+                        action.setOnClickListener {
+                            corrections.forEach { outputLevels.setDelay(requireNotNull(it.target.id), requireNotNull(it.correction)) }
+                            Toast.makeText(this@Studio, "Synchronisation enregistrée.", Toast.LENGTH_SHORT).show()
+                            dialog.dismiss()
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    if (dialog.isShowing) {
+                        status.text = "Calibration interrompue."
+                        action.isEnabled = true
+                    }
+                    throw cancelled
+                } catch (error: Exception) {
+                    status.text = error.localizedMessage ?: "Calibration interrompue."
+                    action.isEnabled = true
+                } finally {
+                    stream.cancelTone()
+                    progress.visibility = View.GONE
+                }
+            }
+        }
+    }
+
+    private fun signedMs(value: Int) = if (value > 0) "+$value ms" else "$value ms"
+
     private fun showSyncSettings() {
         val dialog = AlertDialog.Builder(this).setTitle("Synchroniser les sorties")
             .setNegativeButton("Fermer", null)
+            .setNeutralButton("Calibrer au micro") { _, _ -> showCalibration() }
         val pc = "PC · Synchronisation dans le lecteur Wi-Fi."
         if (BroadcastService.castVolumePercent == null) {
             dialog.setMessage("$pc\nCast · Connectez un récepteur.")
@@ -1080,7 +1195,7 @@ class Studio : AppCompatActivity() {
 
     override fun onStart() { super.onStart(); nextOutputCheck = 0L; nextPcSearch = 0L; handler.post(update) }
     override fun onResume() { super.onResume(); checkUpdatesAutomatically() }
-    override fun onStop() { handler.removeCallbacks(update); super.onStop() }
+    override fun onStop() { calibrationJob?.cancel(); handler.removeCallbacks(update); super.onStop() }
     override fun onDestroy() { pcWorker.shutdown(); castWorker.shutdown(); super.onDestroy() }
 
     companion object {

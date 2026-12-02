@@ -52,7 +52,9 @@ internal object PlaybackCapture {
                             if (gain != 100) buffer.putShort(offset, (sample * gain / 100).toShort())
                         }
                         level(peak / 32768f)
-                        stream.appendPcm(buffer, count)
+                        val capturedAt = System.nanoTime()
+                        stream.appendPcm(buffer, count, capturedAt)
+                        if (count > 0) stream.castTone(buffer, count, capturedAt)
                         encoder.queueInputBuffer(slot, 0, count, samples * 1000000 / 48000, 0)
                         samples += count / 4
                     }

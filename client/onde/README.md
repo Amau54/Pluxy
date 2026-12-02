@@ -12,6 +12,12 @@ Onde restaure le décalage de chaque récepteur Cast et PC. Le lecteur Wi-Fi pro
 
 Le volume général agit sur l’ensemble de la diffusion. **Volumes par sortie** permet d’ajuster le PC, le Cast ou le Bluetooth actif depuis le téléphone. Pour un groupe Cast compatible, **Volumes des enceintes** règle aussi chaque membre.
 
+## Calibration acoustique
+
+Pendant le direct, ouvrez **Synchronisation → Calibrer au micro**. Lancez la lecture du lecteur PC intégré, puis mettez le média sur le téléphone en pause et placez le téléphone au point d’écoute. Onde envoie deux signaux par sortie et garde la première mesure fiable en donnant la priorité au Cast, puis au Bluetooth, puis au PC. Un groupe Cast est mesuré comme une seule sortie.
+
+**Appliquer** enregistre les corrections disponibles par PC. Une mesure non reproductible ou hors plage ne change aucun réglage. Onde mesure le chemin Bluetooth géré par Android. Les écarts Bluetooth restent affichés dans les résultats. La mesure du micro reste sur le téléphone et s’arrête à la fermeture de la fenêtre.
+
 ## Mises à jour
 
 Onde vérifie les mises à jour à l’ouverture et propose de télécharger une version compatible. Pour lancer une vérification manuelle, ouvrez **? → Mises à jour**. Android demande confirmation avant l’installation.
