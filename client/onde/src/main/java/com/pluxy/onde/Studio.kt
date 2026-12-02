@@ -666,7 +666,7 @@ class Studio : AppCompatActivity() {
         groupPanel.addView(label("Enceintes du groupe", 13, muted, "sans-serif-medium"))
         groupPanel.addView(groupStatus)
         memberList = column()
-        groupPanel.addView(memberList)
+        groupPanel.addView(memberList, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
         syncButton = Button(this).apply {
             text = "Calibrer au micro"
@@ -679,7 +679,7 @@ class Studio : AppCompatActivity() {
         mixer = column()
         mixerButton = compactButton("Volumes par sortie") { mixerExpanded = !mixerExpanded; render() }
         card.addView(mixerButton, -1, dp(48))
-        card.addView(mixer)
+        card.addView(mixer, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
         card.addView(syncButton, LinearLayout.LayoutParams(-1, -2).apply {
             topMargin = dp(6)
             bottomMargin = dp(6)
@@ -722,7 +722,7 @@ class Studio : AppCompatActivity() {
         return row
     }
 
-    private val castTint = 0xffb6f2cf.toInt()
+    private val castTint = 0xffffc08b.toInt()
     private val bluetoothTint = 0xffd5c7f5.toInt()
     private val pcTint = 0xffa9dceb.toInt()
     private val phoneTint = 0xffe6cc9d.toInt()
@@ -1169,8 +1169,26 @@ class Studio : AppCompatActivity() {
     private fun guide() {
         AlertDialog.Builder(this).setTitle("Diffuser le son du téléphone")
             .setMessage("1. Connectez vos appareils au même réseau Wi-Fi ou Ethernet.\n\n2. Lancez le direct et autorisez la capture. Si Android le propose, choisissez l’écran entier pour passer d’une application à l’autre.\n\n3. Sélectionnez un récepteur Google Cast ou partagez le lien, puis lancez votre musique.\n\nRéglez le volume du direct dans la notification. Les appels et les applications qui bloquent la capture restent silencieux.")
+            .setNegativeButton("Options") { _, _ -> showOptions() }
             .setNeutralButton("Mises à jour") { _, _ -> openUpdates() }
             .setPositiveButton("Compris", null).show()
+    }
+
+    private fun showOptions() {
+        AlertDialog.Builder(this).setTitle("Options")
+            .setMultiChoiceItems(arrayOf("Menu flottant pendant le direct"),
+                booleanArrayOf(FloatingControls.enabled(this))) { _, _, enabled ->
+                FloatingControls.setEnabled(this, enabled)
+                if (enabled && !Settings.canDrawOverlays(this)) {
+                    try {
+                        startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            android.net.Uri.parse("package:$packageName")))
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        Toast.makeText(this, "Autorisez la superposition dans les paramètres Android.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setPositiveButton("Fermer", null).show()
     }
 
     private fun openUpdates(code: Long = 0) {
