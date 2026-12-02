@@ -837,7 +837,7 @@ class Studio : AppCompatActivity() {
         val dialog = AlertDialog.Builder(this).setTitle("Calibration au micro")
             .setView(ScrollView(this).apply { addView(body) })
             .setNegativeButton("Fermer", null)
-            .setNeutralButton("Réglage manuel") { _, _ -> showSyncSettings() }
+            .setNeutralButton("Réglage manuel") { _, _ -> showSyncSettings(targets) }
             .setPositiveButton("Calibrer tout", null).create()
         dialog.setOnDismissListener { calibrationJob?.cancel() }
         dialog.show()
@@ -995,44 +995,89 @@ class Studio : AppCompatActivity() {
 
     private fun signedMs(value: Int) = if (value > 0) "+$value ms" else "$value ms"
 
-    private fun showSyncSettings() {
-        val dialog = AlertDialog.Builder(this).setTitle("Synchroniser les sorties")
+    private fun showSyncSettings(targets: List<AcousticCalibration.Target>) {
+        val stream = BroadcastService.calibrationStream() ?: return
+        val castId = selectedCast()?.id
+        val castStep = BroadcastService.castDelayStepMs
+        val content = column().apply { setPadding(dp(24), dp(12), dp(24), dp(12)) }
+        val fields = linkedMapOf<AcousticCalibration.Target, EditText>()
+        for (target in targets) {
+            content.addView(label(target.name, 16, paper, "sans-serif-medium"))
+            if (target.kind == AcousticCalibration.Kind.BLUETOOTH) {
+                content.addView(label("Délai piloté par Android", 14, muted))
+            } else {
+                val field = EditText(this).apply {
+                    inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
+                    setSingleLine()
+                    hint = "0 ms"
+                    contentDescription = "Décalage en millisecondes pour ${target.name}"
+                    val current = if (target.kind == AcousticCalibration.Kind.CAST)
+                        BroadcastService.castDelaySegments * castStep
+                    else outputLevels.delay(requireNotNull(target.id)) ?: 0
+                    setText(current.toString())
+                }
+                fields[target] = field
+                content.addView(field, -1, -2)
+            }
+            gap(content, 12)
+        }
+        val cast = fields.keys.firstOrNull { it.kind == AcousticCalibration.Kind.CAST }
+        val pcs = fields.keys.filter { it.kind == AcousticCalibration.Kind.PC }
+        val hint = when {
+            fields.isEmpty() -> "Lancez la lecture sur le Cast ou sur un PC."
+            cast != null -> "Saisissez des valeurs en ms. Une avance peut retarder les autres sorties réglables. Le Cast applique des paliers de $castStep ms."
+            else -> "Saisissez des valeurs en ms. Le lecteur PC peut avancer jusqu’à 75 ms."
+        }
+        val rangeMessage = label(hint, 14, muted)
+        content.addView(rangeMessage)
+        val dialog = AlertDialog.Builder(this).setTitle("Synchronisation manuelle")
+            .setView(ScrollView(this).apply { addView(content) })
             .setNegativeButton("Fermer", null)
-
-        val pc = "PC · Synchronisation dans le lecteur Wi-Fi."
-        if (BroadcastService.castVolumePercent == null) {
-            dialog.setMessage("$pc\nCast · Connectez un récepteur.")
-                .show()
-            return
+            .setPositiveButton("Appliquer", null).show()
+        dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).apply {
+            isEnabled = fields.isNotEmpty()
+            setOnClickListener {
+                if (BroadcastService.calibrationStream() !== stream ||
+                    (cast != null && selectedCast()?.id != castId) ||
+                    pcs.any { it.id !in stream.activePcIds() }) {
+                    dialog.dismiss()
+                    message("Synchronisation", "Les sorties ont changé. Ouvrez à nouveau le réglage.")
+                    return@setOnClickListener
+                }
+                val requested = fields.mapValues { (_, field) ->
+                    val delay = field.text.toString().trim().toIntOrNull()
+                    if (delay == null || delay !in -60000..60000) {
+                        field.error = "Saisissez une valeur entre −60 000 et 60 000 ms."
+                        return@setOnClickListener
+                    }
+                    delay
+                }
+                val castRequest = cast?.let(requested::getValue)
+                val shift = maxOf(0, -(castRequest ?: 0),
+                    pcs.maxOfOrNull { -75 - requested.getValue(it) } ?: 0)
+                val shiftedCast = castRequest?.plus(shift)
+                val segments = shiftedCast?.let { (it + castStep / 2) / castStep }
+                val applied = requested.mapValues { (target, delay) ->
+                    if (target == cast) requireNotNull(segments) * castStep else delay + shift
+                }
+                if ((segments ?: 0) > LiveStream.MAX_DELAY_SEGMENTS ||
+                    pcs.any { applied.getValue(it) > 60000 } || (fields.size == 1 && shift > 0)) {
+                    rangeMessage.text = "Décalage hors plage pour les sorties connectées."
+                    return@setOnClickListener
+                }
+                pcs.forEach { outputLevels.setDelay(requireNotNull(it.id), applied.getValue(it)) }
+                if (segments != null && segments != BroadcastService.castDelaySegments) {
+                    startService(Intent(this@Studio, BroadcastService::class.java)
+                        .setAction(BroadcastService.SET_CAST_DELAY)
+                        .putExtra(BroadcastService.CAST_DELAY_SEGMENTS, segments))
+                }
+                dialog.dismiss()
+                message("Réglages appliqués", applied.entries.joinToString("\n") { (target, delay) ->
+                    "${target.name} · ${signedMs(delay)}"
+                })
+            }
         }
-        val content = column().apply { setPadding(dp(24), dp(12), dp(24), dp(4)) }
-        content.addView(label(pc, 14, paper))
-        gap(content, 16)
-        val caption = label("", 16, paper, "sans-serif-medium")
-        content.addView(caption)
-        val slider = SeekBar(this).apply {
-            max = LiveStream.MAX_DELAY_SEGMENTS
-            progress = BroadcastService.castDelaySegments
-            contentDescription = "Retard supplémentaire du Cast"
-            styleSlider()
-        }
-        fun updateCaption(value: Int) {
-            caption.text = "Retard Cast · + " + "${value * BroadcastService.castDelayStepMs} ms"
-        }
-        updateCaption(slider.progress)
-        slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onStartTrackingTouch(bar: SeekBar) = Unit
-            override fun onStopTrackingTouch(bar: SeekBar) = Unit
-            override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) = updateCaption(value)
-        })
-        content.addView(slider, -1, dp(48))
-        content.addView(label("Appliquer relance la lecture Cast.", 13, muted))
-        dialog.setView(ScrollView(this).apply { addView(content) })
-            .setPositiveButton("Appliquer") { _, _ ->
-                if (BroadcastService.active) startService(Intent(this, BroadcastService::class.java)
-                    .setAction(BroadcastService.SET_CAST_DELAY)
-                    .putExtra(BroadcastService.CAST_DELAY_SEGMENTS, slider.progress))
-            }.show()
     }
 
     private fun SeekBar.styleSlider(tint: Int = accent) {
