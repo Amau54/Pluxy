@@ -4,6 +4,12 @@ Onde diffuse l’audio autorisé par Android vers Google Cast et les ordinateurs
 
 [Télécharger l’APK de Pluxy Onde](https://github.com/Amau54/Pluxy/releases/download/onde-latest/Pluxy-Onde.apk)
 
+## Favoris et synchronisation
+
+Depuis l’accueil, utilisez **+ Favori** pour combiner un ou plusieurs PC, une destination Cast et la sortie Bluetooth active. Un appui sur le favori lance le direct ou réutilise celui en cours et envoie les demandes aux PC sélectionnés. Acceptez la demande sur Windows. Connectez la sortie Bluetooth dans Android pour que le favori l’utilise.
+
+Onde restaure le décalage Cast de chaque récepteur. Le lecteur Wi-Fi conserve son dernier décalage dans le navigateur, pour la même adresse du téléphone. Un décalage négatif s’applique en mode rapide.
+
 ## Mises à jour
 
 Onde vérifie les mises à jour à l’ouverture et propose de télécharger une version compatible. Pour lancer une vérification manuelle, ouvrez **? → Mises à jour**. Android demande confirmation avant l’installation.

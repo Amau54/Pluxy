@@ -12,7 +12,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** Monitors the receiver independently from the Android capture service. */
-internal class CastPlayback {
+internal class CastPlayback(private val savedDelay: (String) -> Int) {
     private var session: CastSession? = null
     private var attempt = 0
     private var startedAt = 0L
@@ -89,6 +89,7 @@ internal class CastPlayback {
         }
         if (session !== current) {
             useSession(current)
+            delaySegments = current.castDevice?.deviceId?.let(savedDelay) ?: 0
             load(current, url, 0)
         }
 

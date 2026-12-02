@@ -18,6 +18,13 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray) : 
     private val server = ServerSocket(0, 12, address)
     private val path = "/" + UUID.randomUUID().toString() + "/"
     val url = "http://${address.hostAddress}:${server.localPort}$path"
+    data class Listener(val address: String, val kind: String)
+    private val browsers = mutableMapOf<Socket, Listener>()
+
+    fun listeners(): List<Listener> = synchronized(browsers) {
+        browsers.values.distinct().sortedBy { it.address }
+    }
+
     private val clients = mutableSetOf<Socket>()
     private val workers = ThreadPoolExecutor(0, 12, 15, TimeUnit.SECONDS, SynchronousQueue())
     private val lock = Object()
@@ -45,7 +52,10 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray) : 
                                 // Receivers routinely close requests when seeking the live edge.
                             } catch (_: InterruptedException) {
                                 Thread.currentThread().interrupt()
-                            } finally { synchronized(clients) { clients.remove(socket) } }
+                            } finally {
+                                synchronized(browsers) { browsers.remove(socket) }
+                                synchronized(clients) { clients.remove(socket) }
+                            }
                         }
                     } catch (_: java.util.concurrent.RejectedExecutionException) {
                         clients.remove(socket)
@@ -114,7 +124,18 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray) : 
             if (suffix == 0x0d0a0d0a) break
         }
         if (suffix != 0x0d0a0d0a) return
-        val request = header.toString("US-ASCII").substringBefore("\r\n").split(' ')
+        val raw = header.toString("US-ASCII")
+        val request = raw.substringBefore("\r\n").split(' ')
+        fun noteBrowser() {
+            val agent = raw.lineSequence().firstOrNull { it.startsWith("User-Agent:", true) }.orEmpty().lowercase()
+            val kind = when {
+                "iphone" in agent || "android" in agent && "mobile" in agent -> "Téléphone"
+                "ipad" in agent || "android" in agent -> "Tablette"
+                "windows" in agent || "macintosh" in agent || "x11" in agent -> "Ordinateur"
+                else -> "Appareil Wi-Fi"
+            }
+            synchronized(browsers) { browsers[socket] = Listener(socket.inetAddress.hostAddress.orEmpty(), kind) }
+        }
         val method = request.firstOrNull()
         val requestTarget = request.getOrNull(1).orEmpty()
         val target = requestTarget.substringBefore('?')
@@ -145,6 +166,7 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray) : 
                     try {
                         socket.tcpNoDelay = true
                         reply("200 OK", "application/octet-stream", continuous = true)
+                        noteBrowser()
                         continuousPcm(out)
                     } finally {
                         pcmSlots.release()
@@ -153,7 +175,7 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray) : 
             }
             "live.aac" -> {
                 reply("200 OK", "audio/aac", continuous = true)
-                if (method == "GET") continuousAudio(out)
+                if (method == "GET") { noteBrowser(); continuousAudio(out) }
             }
             "cast.m3u8" -> reply("200 OK", PLAYLIST_TYPE,
                 ("#EXTM3U\n#EXT-X-VERSION:7\n" +

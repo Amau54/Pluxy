@@ -56,6 +56,19 @@ let source;
 let delay;
 let fastSession;
 let committedAdvance = 0;
+// Cookies are shared across the temporary ports used for each live stream.
+function readSync() {
+  try {
+    const match = document.cookie.match(/(?:^|; *)ondeSync=(-?\d+)(?:;|$)/);
+    return match ? Math.max(-MAX_ADVANCE_MS, Math.min(10000, Number(match[1]))) : 0;
+  } catch { return 0; }
+}
+let savedSync = readSync();
+function saveSync(value) {
+  savedSync = value;
+  try { document.cookie = 'ondeSync=' + value + '; Path=/; Max-Age=31536000; SameSite=Lax'; } catch {}
+}
+slider.value = String(Math.max(0, savedSync));
 player.src = stream;
 player.onplaying = () => {
   stopFast();
@@ -77,6 +90,7 @@ function updateDelay() {
 }
 
 function commitDelay() {
+  saveSync(Number(slider.value));
   const advance = Math.min(0, Number(slider.value));
   if (fastSession && advance !== committedAdvance) {
     stopFast();
@@ -125,6 +139,7 @@ async function playFast() {
     if (fastSession !== session) return;
     session.output = context.createGain();
     slider.min = String(-MAX_ADVANCE_MS);
+    slider.value = String(savedSync);
     slider.disabled = false;
     committedAdvance = Math.min(0, Number(slider.value));
     const bufferSeconds = NORMAL_BUFFER + committedAdvance / 1000;
@@ -202,6 +217,7 @@ enable.addEventListener('click', async () => {
 
 document.querySelector('#live').addEventListener('click', () => {
   slider.value = '0';
+  saveSync(0);
   if (fastSession) {
     stopFast();
     playFast();

@@ -8,7 +8,6 @@ import android.graphics.*
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
-import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.projection.*
@@ -21,7 +20,16 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.mediarouter.app.MediaRouteButton
+import com.google.android.gms.cast.CastDevice
 import com.google.android.gms.cast.framework.*
+import androidx.mediarouter.media.MediaRouter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -65,7 +73,13 @@ class Studio : AppCompatActivity() {
     private var pcSearchRunning = false
     private var onPcSearchComplete: (() -> Unit)? = null
     private var nextPcSearch = 0L
-    private val mediaAttributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
+    private val favorites by lazy { Favorites(this) }
+    private lateinit var favoriteRows: LinearLayout
+    private var pendingFavorite: Favorite? = null
+    private var favoriteJob: Job? = null
+    private var awaitingConsent = false
+    private var captureDeadline = 0L
+    private val mediaRouter by lazy { MediaRouter.getInstance(this) }
     private var nextOutputCheck = 0L
     private lateinit var route: MediaRouteButton
     private var castAvailable = false
@@ -119,6 +133,10 @@ class Studio : AppCompatActivity() {
         body.addView(label("Diffusion", 44, paper, "serif"))
         gap(body, 16)
         addSignalCard()
+        addFavorites()
+        pendingFavorite = favorites.all().firstOrNull { it.id == savedInstanceState?.getString("pendingFavorite") }
+        awaitingConsent = savedInstanceState?.getBoolean("awaitingConsent") == true
+        captureDeadline = savedInstanceState?.getLong("captureDeadline") ?: 0L
         gap(body, 12)
         addVolumeCard(body)
         gap(body, 24)
@@ -171,7 +189,7 @@ class Studio : AppCompatActivity() {
             minimumHeight = dp(56)
             setOnClickListener {
                 if (BroadcastService.active) stopService(Intent(this@Studio, BroadcastService::class.java))
-                else authorize()
+                else if (pendingFavorite == null) startCapture()
             }
         }
         body.addView(action, -1, -2)
@@ -191,12 +209,16 @@ class Studio : AppCompatActivity() {
             when {
                 BroadcastService.casting.contains("touchez pour réessayer") ->
                     startService(Intent(this, BroadcastService::class.java).setAction(BroadcastService.RETRY_CAST))
-                castAvailable -> route.showDialog()
+                castAvailable -> {
+                    if (BroadcastService.active) startService(Intent(this, BroadcastService::class.java)
+                        .setAction(BroadcastService.MANUAL_CAST))
+                    route.showDialog()
+                }
                 else -> guideCast()
             }
         }
         gap(body, 8)
-        val linkIcon = label("↗", 26, accent).apply { gravity = Gravity.CENTER }
+        val linkIcon = DeviceIcon(this, "Ordinateur", accent)
         linkLabel = destination("Ordinateur · Wi-Fi", linkIcon) {
             showPcPicker()
         }
@@ -230,17 +252,52 @@ class Studio : AppCompatActivity() {
         }
     }
 
+    private fun deviceRow(kind: String, title: String, detail: String, click: (() -> Unit)? = null): LinearLayout {
+        val row = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(64)
+            background = pressable(panel, 15, border)
+            setPadding(dp(12), dp(7), dp(9), dp(7))
+            if (click != null) {
+                isFocusable = true
+                setOnClickListener { click() }
+            }
+        }
+        row.addView(DeviceIcon(this, kind, accent).apply {
+            background = shape(ground, 11)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, dp(38), dp(38))
+        val copy = column().apply { setPadding(dp(12), 0, dp(4), 0) }
+        copy.addView(label(title, 16, paper, "sans-serif-medium"))
+        gap(copy, 5)
+        copy.addView(label(detail, 13, muted))
+        row.addView(copy, LinearLayout.LayoutParams(0, -2, 1f))
+        return row
+    }
+
+    private fun compactButton(title: String, click: () -> Unit) = Button(this).apply {
+        text = title
+        isAllCaps = false
+        setTextColor(accent)
+        background = pressable(ground, 12, border)
+        minimumHeight = dp(48)
+        minimumWidth = dp(48)
+        setPadding(dp(10), 0, dp(10), 0)
+        setOnClickListener { click() }
+    }
+
     private fun showPcPicker() {
-        val list = column().apply { setPadding(dp(16), dp(8), dp(16), dp(8)) }
-        val dialog = AlertDialog.Builder(this).setTitle("Choisir un PC")
+        val list = column().apply { setPadding(dp(18), dp(8), dp(18), dp(6)) }
+        val dialog = AlertDialog.Builder(this).setTitle("Ordinateur · Wi-Fi")
             .setView(ScrollView(this).apply { addView(list) })
             .setNegativeButton("Fermer", null)
             .setNeutralButton("Lien manuel") { _, _ ->
-                if (BroadcastService.url.isEmpty()) message("Ordinateur · Wi-Fi", "Lancez le direct pour obtenir le lien.")
+                if (BroadcastService.url.isEmpty()) Toast.makeText(this, "Lancez le direct.", Toast.LENGTH_SHORT).show()
                 else shareLink()
             }.create()
         list.addView(label("Recherche sur le réseau…", 15, muted))
         dialog.show()
+        dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
         fun populate() {
             if (!dialog.isShowing) return
             list.removeAllViews()
@@ -248,34 +305,260 @@ class Studio : AppCompatActivity() {
                 list.addView(label("Aucun PC détecté. Ouvrez Pluxy sur Windows.", 15, muted))
             }
             for (pc in pcPlayers) {
-                val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-                val open = Button(this).apply {
-                    text = pc.name
-                    isAllCaps = false
-                    setOnClickListener { dialog.dismiss(); offerPc(pc) }
+                val row = deviceRow("Ordinateur", pc.name, "Pluxy · Wi-Fi") {
+                    dialog.dismiss()
+                    if (BroadcastService.url.isNotEmpty()) offerPc(pc)
+                    else playFavorite(Favorite(name = pc.name, pcs = listOf(Destination(pc.id, pc.name)),
+                        cast = selectedCast(), bluetooth = false))
                 }
-                row.addView(open, LinearLayout.LayoutParams(0, -2, 1f))
-                val star = Button(this).apply {
-                    minimumWidth = dp(50)
-                    fun updateStar() {
-                        val saved = pcPreferences.contains(pc.id)
-                        text = if (saved) "★" else "☆"
-                        contentDescription = if (saved) "Retirer ${pc.name} des favoris" else "Épingler ${pc.name}"
-                    }
+                val star = compactButton("☆") {}
+                fun updateStar() {
+                    val saved = pcPreferences.contains(pc.id)
+                    star.text = if (saved) "★" else "☆"
+                    star.contentDescription = if (saved) "Retirer ${pc.name} des favoris" else "Épingler ${pc.name}"
+                }
+                updateStar()
+                star.setOnClickListener {
+                    val edit = pcPreferences.edit()
+                    if (pcPreferences.contains(pc.id)) edit.remove(pc.id) else edit.putString(pc.id, pc.name)
+                    edit.apply()
                     updateStar()
-                    setOnClickListener {
-                        val edit = pcPreferences.edit()
-                        if (pcPreferences.contains(pc.id)) edit.remove(pc.id) else edit.putString(pc.id, pc.name)
-                        edit.apply()
-                        updateStar()
-                        renderPcFavorites()
-                    }
+                    renderPcFavorites()
                 }
-                row.addView(star, dp(52), dp(48))
-                list.addView(row)
+                row.addView(star, dp(48), dp(48))
+                list.addView(row, -1, -2)
+                gap(list, 8)
+            }
+            val listeners = BroadcastService.wifiListeners
+            if (listeners.isNotEmpty()) {
+                gap(list, 8)
+                list.addView(label("En écoute", 15, accent, "sans-serif-medium"))
+                gap(list, 8)
+                for (listener in listeners) {
+                    list.addView(deviceRow(listener.kind, listener.kind, listener.address), -1, -2)
+                    gap(list, 8)
+                }
             }
         }
         searchPcs(::populate)
+        val refresh = object : Runnable {
+            private var last = BroadcastService.wifiListeners
+            override fun run() {
+                if (!dialog.isShowing) return
+                val current = BroadcastService.wifiListeners
+                if (last != current) { last = current; populate() }
+                handler.postDelayed(this, 1000)
+            }
+        }
+        handler.postDelayed(refresh, 1000)
+        dialog.setOnDismissListener { handler.removeCallbacks(refresh) }
+    }
+
+    private fun addFavorites() {
+        gap(body, 17)
+        val heading = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        heading.addView(label("Favoris de diffusion", 22, paper, "serif").apply {
+            isAccessibilityHeading = true
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        heading.addView(compactButton("+ Favori") { editFavorite() }.apply {
+            contentDescription = "Nouveau favori de diffusion"
+        })
+        body.addView(heading)
+        gap(body, 8)
+        favoriteRows = column()
+        body.addView(favoriteRows, -1, -2)
+        renderFavorites()
+    }
+
+    private fun renderFavorites() {
+        favoriteRows.removeAllViews()
+        for (favorite in favorites.all()) {
+            val destinations = favorite.pcs.map { it.name } + listOfNotNull(favorite.cast?.name,
+                "Bluetooth".takeIf { favorite.bluetooth })
+            val row = deviceRow("Favori", favorite.name, destinations.joinToString(" · ")) { playFavorite(favorite) }
+            row.addView(compactButton("⋯") { editFavorite(favorite) }.apply {
+                contentDescription = "Modifier ${favorite.name}"
+                textSize = 23f
+            }, dp(48), dp(48))
+            favoriteRows.addView(row, -1, -2)
+            gap(favoriteRows, 8)
+        }
+    }
+
+    private fun castDestination(route: MediaRouter.RouteInfo): Destination? =
+        route.extras?.let(CastDevice::getFromBundle)?.let { Destination(it.deviceId, it.friendlyName) }
+
+    private fun selectedCast() = if (castAvailable) castDestination(mediaRouter.selectedRoute) else null
+
+    private fun castRoutes(): List<MediaRouter.RouteInfo> {
+        val selector = BroadcastService.castContext?.mergedSelector ?: return emptyList()
+        return mediaRouter.routes.filter { it.isEnabled && it.matchesSelector(selector) && castDestination(it) != null }
+    }
+
+    private fun chooseCast(onPicked: (Destination?) -> Unit) {
+        val list = column().apply { setPadding(dp(18), dp(8), dp(18), dp(8)) }
+        val dialog = AlertDialog.Builder(this).setTitle("Choisir une destination Cast")
+            .setView(ScrollView(this).apply { addView(list) })
+            .setNeutralButton("Sans Cast") { _, _ -> onPicked(null) }
+            .setNegativeButton("Fermer", null).create()
+        fun populate() {
+            list.removeAllViews()
+            val choices = castRoutes().mapNotNull(::castDestination).distinctBy { it.id }
+            if (choices.isEmpty()) list.addView(label("Aucun récepteur Cast disponible.", 15, muted))
+            for (item in choices) {
+                list.addView(deviceRow("Cast", item.name, "Google Cast") { onPicked(item); dialog.dismiss() })
+                gap(list, 8)
+            }
+        }
+        val callback = object : MediaRouter.Callback() {
+            override fun onRouteAdded(router: MediaRouter, info: MediaRouter.RouteInfo) = populate()
+            override fun onRouteChanged(router: MediaRouter, info: MediaRouter.RouteInfo) = populate()
+            override fun onRouteRemoved(router: MediaRouter, info: MediaRouter.RouteInfo) = populate()
+        }
+        dialog.setOnDismissListener { mediaRouter.removeCallback(callback) }
+        dialog.show()
+        dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
+        BroadcastService.castContext?.mergedSelector?.let {
+            mediaRouter.addCallback(it, callback, MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN)
+        }
+        populate()
+    }
+
+    private fun editFavorite(previous: Favorite? = null) {
+        val panel = column().apply { setPadding(dp(18), dp(8), dp(18), dp(8)) }
+        val name = EditText(this).apply {
+            hint = "Nom du favori"
+            setSingleLine()
+            filters = arrayOf(android.text.InputFilter.LengthFilter(48))
+            setText(previous?.name.orEmpty())
+        }
+        panel.addView(name, -1, -2)
+        gap(panel, 12)
+        val pcs = previous?.pcs.orEmpty().associateByTo(linkedMapOf()) { it.id }
+        var cast = previous?.cast ?: selectedCast().takeIf { previous == null }
+        val pcButton = compactButton("Choisir des PC") {}
+        fun updatePcs() { pcButton.text = pcs.values.joinToString(" · ") { it.name }.ifEmpty { "Choisir des PC" } }
+        pcButton.setOnClickListener {
+            val choices = (pcPlayers.map { Destination(it.id, it.name) } + pcs.values +
+                pcPreferences.all.entries.map { Destination(it.key, it.value.toString()) }).distinctBy { it.id }
+            if (choices.isEmpty()) {
+                searchPcs { if (pcPlayers.isNotEmpty()) pcButton.performClick()
+                    else Toast.makeText(this, "Aucun PC détecté.", Toast.LENGTH_SHORT).show() }
+                return@setOnClickListener
+            }
+            val checked = BooleanArray(choices.size) { pcs.containsKey(choices[it].id) }
+            AlertDialog.Builder(this).setTitle("Ordinateurs")
+                .setMultiChoiceItems(choices.map { it.name }.toTypedArray(), checked) { _, i, value -> checked[i] = value }
+                .setNegativeButton("Annuler", null)
+                .setPositiveButton("Valider") { _, _ ->
+                    pcs.clear()
+                    choices.forEachIndexed { index, item -> if (checked[index]) pcs[item.id] = item }
+                    updatePcs()
+                }.show()
+        }
+        updatePcs()
+        panel.addView(pcButton, -1, -2)
+        gap(panel, 8)
+        val castButton = compactButton(cast?.name ?: "Choisir un Cast") {}
+        castButton.setOnClickListener { chooseCast { cast = it; castButton.text = it?.name ?: "Choisir un Cast" } }
+        panel.addView(castButton, -1, -2)
+        gap(panel, 8)
+        val bluetooth = CheckBox(this).apply {
+            text = "Utiliser la sortie Bluetooth active"
+            isChecked = previous?.bluetooth == true
+            minHeight = dp(48)
+        }
+        panel.addView(bluetooth)
+        val dialog = AlertDialog.Builder(this).setTitle(if (previous == null) "Nouveau favori" else "Modifier le favori")
+            .setView(ScrollView(this).apply { addView(panel) })
+            .setNegativeButton("Annuler", null)
+            .setPositiveButton("Enregistrer", null).apply {
+                if (previous != null) setNeutralButton("Supprimer", null)
+            }.create()
+        dialog.show()
+        dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val title = name.text.toString().trim()
+            if (title.isEmpty()) { name.error = "Donnez un nom au favori."; return@setOnClickListener }
+            if (pcs.isEmpty() && cast == null && !bluetooth.isChecked) {
+                Toast.makeText(this, "Choisissez une destination.", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val updated = Favorite(name = title, pcs = pcs.values.toList(), cast = cast, bluetooth = bluetooth.isChecked)
+            favorites.save(if (previous == null) favorites.all() + updated
+                else favorites.all().map { if (it.id == previous.id) updated.copy(id = previous.id) else it })
+            renderFavorites()
+            dialog.dismiss()
+        }
+        if (previous != null) dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            AlertDialog.Builder(this).setTitle("Supprimer ${previous.name} ?").setNegativeButton("Annuler", null)
+                .setPositiveButton("Supprimer") { _, _ ->
+                    favorites.save(favorites.all().filterNot { it.id == previous.id })
+                    renderFavorites()
+                    dialog.dismiss()
+                }.show()
+        }
+    }
+
+    private fun playFavorite(favorite: Favorite) {
+        if (awaitingConsent || pendingFavorite != null) return
+        favoriteJob?.cancel()
+        if (BroadcastService.url.isNotEmpty()) {
+            startService(profileIntent(favorite).setAction(BroadcastService.PROFILE))
+            connectFavorite(favorite, BroadcastService.url)
+        } else {
+            pendingFavorite = favorite
+            startCapture()
+        }
+    }
+
+    private fun profileIntent(favorite: Favorite) = Intent(this, BroadcastService::class.java)
+        .putExtra(BroadcastService.PROFILE_CAST, favorite.cast?.id.orEmpty())
+        .putExtra(BroadcastService.PROFILE_BLUETOOTH, favorite.bluetooth)
+
+    private fun connectFavorite(favorite: Favorite, stream: String) {
+        favoriteJob = lifecycleScope.launch {
+            val castResult = async { connectCast(favorite.cast, stream) }
+            val reports = withContext(Dispatchers.IO) {
+                if (favorite.pcs.isEmpty()) emptyList()
+                else {
+                    val online = runCatching { pcDiscovery.find() }.getOrDefault(emptyList()).associateBy { it.id }
+                    favorite.pcs.map { target ->
+                        currentCoroutineContext().ensureActive()
+                        if (stream != BroadcastService.url) return@map "Direct arrêté"
+                        val pc = online[target.id] ?: return@map "${target.name} hors ligne"
+                        runCatching { pcDiscovery.offer(pc, stream) }.getOrDefault("${target.name} indisponible")
+                    }.distinct()
+                }
+            }.toMutableList()
+            castResult.await()?.let(reports::add)
+            if (favorite.bluetooth && getSystemService(AudioManager::class.java).bluetoothMediaOutputs().isEmpty())
+                reports.add("Bluetooth non connecté")
+            if (reports.isNotEmpty() && stream == BroadcastService.url)
+                Toast.makeText(this@Studio, reports.joinToString("\n"), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private suspend fun connectCast(target: Destination?, stream: String): String? {
+        target ?: return null
+        val deadline = SystemClock.elapsedRealtime() + 3000
+        while (!castChecked && SystemClock.elapsedRealtime() < deadline) delay(100)
+        val selector = BroadcastService.castContext?.mergedSelector ?: return "${target.name} indisponible"
+        val callback = object : MediaRouter.Callback() {}
+        mediaRouter.addCallback(selector, callback, MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN)
+        try {
+            var selected = false
+            repeat(40) {
+                if (stream != BroadcastService.url) return null
+                val connected = BroadcastService.castContext?.sessionManager?.currentCastSession
+                if (connected?.isConnected == true && connected.castDevice?.deviceId == target.id) return null
+                if (!selected) castRoutes().firstOrNull { castDestination(it)?.id == target.id }?.let {
+                    selected = runCatching { mediaRouter.selectRoute(it) }.isSuccess
+                }
+                delay(250)
+            }
+            return "${target.name} indisponible"
+        } finally { mediaRouter.removeCallback(callback) }
     }
 
     private fun renderPcFavorites() {
@@ -324,17 +607,7 @@ class Studio : AppCompatActivity() {
     private fun refreshLocalOutput(now: Long) {
         if (now < nextOutputCheck) return
         nextOutputCheck = now + 1000
-        val devices = if (Build.VERSION.SDK_INT >= 33) {
-            runCatching { getSystemService(AudioManager::class.java).getAudioDevicesForAttributes(mediaAttributes) }
-                .getOrDefault(emptyList())
-        } else emptyList()
-        val bluetooth = devices.filter { device ->
-            device.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                device.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                device.type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
-                device.type == AudioDeviceInfo.TYPE_BLE_BROADCAST ||
-                device.type == AudioDeviceInfo.TYPE_HEARING_AID
-        }
+        val bluetooth = getSystemService(AudioManager::class.java).bluetoothMediaOutputs()
         localOutputLabel.showText(when {
             bluetooth.any { it.type == AudioDeviceInfo.TYPE_BLE_BROADCAST } -> "Partage audio Bluetooth actif"
             bluetooth.isNotEmpty() -> bluetooth.map { it.productName.toString() }.distinct().joinToString(" · ")
@@ -641,6 +914,12 @@ class Studio : AppCompatActivity() {
             .setNeutralButton("Copier") { _,_ -> getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Pluxy Onde",url)) }
             .setNegativeButton("Fermer",null).show()
     }
+    private fun startCapture() {
+        if (awaitingConsent) return
+        awaitingConsent = true
+        authorize()
+    }
+
     private fun authorize() {
         localMessage = ""
         val permissions = buildList {
@@ -660,19 +939,37 @@ class Studio : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode,permissions,grantResults)
         if (requestCode != 1) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) consent()
-        else localMessage = "Autorisez l’audio dans les paramètres de l’application pour lancer le direct."
+        else {
+            awaitingConsent = false
+            pendingFavorite = null
+            localMessage = "Autorisez l’audio dans les paramètres de l’application pour lancer le direct."
+        }
     }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
         super.onActivityResult(requestCode,resultCode,data)
         if (requestCode != 2) return
+        awaitingConsent = false
         if (resultCode == RESULT_OK && data != null) {
-            startForegroundService(Intent(this,BroadcastService::class.java).putExtra("consent",data))
-        } else localMessage = "Capture annulée. Vous pouvez relancer le direct."
+            captureDeadline = SystemClock.elapsedRealtime() + 5000
+            val start = pendingFavorite?.let(::profileIntent) ?: Intent(this, BroadcastService::class.java)
+            startForegroundService(start.putExtra("consent", data))
+        } else {
+            pendingFavorite = null
+            localMessage = "Capture annulée. Vous pouvez relancer le direct."
+        }
     }
     private fun TextView.showText(value: String) { if (text.toString() != value) text = value }
 
     private fun render() {
         val live = BroadcastService.active
+        val launch = pendingFavorite
+        if (!awaitingConsent && launch != null) {
+            val stream = BroadcastService.url
+            if (stream.isNotEmpty()) {
+                pendingFavorite = null
+                connectFavorite(launch, stream)
+            } else if (SystemClock.elapsedRealtime() >= captureDeadline) pendingFavorite = null
+        }
         val castVolume = BroadcastService.castVolumePercent
         val volume = castVolume ?: BroadcastService.gainPercent
         val group = BroadcastService.castGroup
@@ -722,6 +1019,13 @@ class Studio : AppCompatActivity() {
 
         meter.sample(live, BroadcastService.level)
     }
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("pendingFavorite", pendingFavorite?.id)
+        outState.putBoolean("awaitingConsent", awaitingConsent)
+        outState.putLong("captureDeadline", captureDeadline)
+    }
+
     override fun onStart() { super.onStart(); nextOutputCheck = 0L; nextPcSearch = 0L; handler.post(update) }
     override fun onResume() { super.onResume(); checkUpdatesAutomatically() }
     override fun onStop() { handler.removeCallbacks(update); super.onStop() }

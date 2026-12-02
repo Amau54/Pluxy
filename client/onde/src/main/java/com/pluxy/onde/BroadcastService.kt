@@ -12,6 +12,10 @@ import java.net.Inet4Address
 
 class BroadcastService : Service() {
     companion object {
+        const val PROFILE = "com.pluxy.onde.PROFILE"
+        const val PROFILE_CAST = "profileCast"
+        const val PROFILE_BLUETOOTH = "profileBluetooth"
+        const val MANUAL_CAST = "com.pluxy.onde.MANUAL_CAST"
         const val STOP = "com.pluxy.onde.STOP"
         const val RETRY_CAST = "com.pluxy.onde.RETRY_CAST"
         const val LOWER_VOLUME = "com.pluxy.onde.LOWER_VOLUME"
@@ -35,6 +39,8 @@ class BroadcastService : Service() {
         @Volatile var signalAt = 0L; private set
         @Volatile var active = false; private set
         @Volatile var url = ""; private set
+        @Volatile internal var wifiListeners = emptyList<LiveStream.Listener>()
+            private set
         @Volatile var error = ""; private set
         @Volatile var level = 0f; private set
         @Volatile var since = 0L; private set
@@ -49,7 +55,11 @@ class BroadcastService : Service() {
     private var stream: LiveStream? = null
     private var projection: MediaProjection? = null
     private var network: Network? = null
-    private val cast = CastPlayback()
+    private val sync by lazy { getSharedPreferences("cast_sync", MODE_PRIVATE) }
+    private val cast = CastPlayback { sync.getInt(it, 0).coerceIn(0, LiveStream.MAX_DELAY_SEGMENTS) }
+    private var profileCast: String? = null
+    private var profileBluetooth = false
+    private var profileOutputAvailable = false
     private val groupMixer by lazy { CastGroupMixer(this, main) }
     private var notification: BroadcastNotification? = null
     private var lastAudibleGain = 100
@@ -61,14 +71,19 @@ class BroadcastService : Service() {
         override fun run() {
             val source = stream ?: return
             if (!capturing) return
+            updateLocalOutput()
+            wifiListeners = source.listeners()
             localAudioMuted = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0
             if (getSystemService(ConnectivityManager::class.java).getNetworkCapabilities(network) == null) {
                 fail("Réseau déconnecté. Reconnectez le téléphone puis relancez le direct.")
                 return
             }
             if (source.ready) {
-                val session = castContext?.sessionManager?.currentCastSession?.takeIf { it.isConnected }
+                val session = castContext?.sessionManager?.currentCastSession?.takeIf {
+                    it.isConnected && (profileCast == null || profileCast == it.castDevice?.deviceId)
+                }
                 casting = cast.update(session, url)
+                castDelaySegments = cast.delaySegments
                 groupMixer.update(session?.castDevice)
                 castGroup = groupMixer.state
                 refreshCastVolume()
@@ -79,6 +94,25 @@ class BroadcastService : Service() {
     }
 
     private fun fail(message: String) { error = message; stopSelf() }
+
+    private fun updateLocalOutput(force: Boolean = false) {
+        if (!profileBluetooth && !force) return
+        val available = profileBluetooth && audioManager.bluetoothMediaOutputs().isNotEmpty()
+        if (!force && available == profileOutputAvailable) return
+        profileOutputAvailable = available
+        if (available) {
+            restoreLocalAudio()
+            if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0)
+                runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 1, 0) }
+        } else muteLocalAudio()
+    }
+
+    private fun applyProfile(intent: Intent) {
+        cast.stop(url)
+        profileCast = intent.getStringExtra(PROFILE_CAST)
+        profileBluetooth = intent.getBooleanExtra(PROFILE_BLUETOOTH, false)
+        updateLocalOutput(force = true)
+    }
 
     private fun muteLocalAudio() {
         val stream = AudioManager.STREAM_MUSIC
@@ -157,6 +191,12 @@ class BroadcastService : Service() {
             return START_NOT_STICKY
         }
         val action = intent.action
+        if (action == PROFILE || action == MANUAL_CAST) {
+            if (!active) stopSelf()
+            else if (action == PROFILE) applyProfile(intent)
+            else profileCast = null
+            return START_NOT_STICKY
+        }
         if (action == TOGGLE_LOCAL_AUDIO) {
             if (active) {
                 if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
@@ -171,6 +211,9 @@ class BroadcastService : Service() {
             if (active && url.isNotEmpty() && castVolumePercent != null) {
                 castDelaySegments = intent.getIntExtra(CAST_DELAY_SEGMENTS, 0)
                     .coerceIn(0, LiveStream.MAX_DELAY_SEGMENTS)
+                castContext?.sessionManager?.currentCastSession?.castDevice?.deviceId?.let {
+                    sync.edit().putInt(it, castDelaySegments).apply()
+                }
                 cast.setDelay(url, castDelaySegments)
             } else if (!active) stopSelf()
             return START_NOT_STICKY
@@ -213,7 +256,7 @@ class BroadcastService : Service() {
                 .getMediaProjection(Activity.RESULT_OK, consent) ?: error("Autorisation expirée.")
             projection = token
             token.registerCallback(projectionCallback, main)
-            muteLocalAudio()
+            applyProfile(intent)
             localAudioMuted = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0
             capturing = true
             url = source.url
@@ -248,6 +291,7 @@ class BroadcastService : Service() {
         gainPercent = 100
         castVolumePercent = null
         castDelaySegments = 0
+        wifiListeners = emptyList()
         castGroup = null
         level = 0f; signalAt = 0L; url = ""; casting = ""; active = false
         stopForeground(STOP_FOREGROUND_REMOVE)
