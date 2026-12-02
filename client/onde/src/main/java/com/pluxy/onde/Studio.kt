@@ -70,6 +70,14 @@ class Studio : AppCompatActivity() {
     private var onPcSearchComplete: (() -> Unit)? = null
     private var nextPcSearch = 0L
     private val outputLevels by lazy { OutputLevels(this) }
+    private lateinit var mixer: LinearLayout
+    private var mixerExpanded = true
+    private var mixerLayoutKey = ""
+    private val volumeRefresh = mutableListOf<() -> Unit>()
+    private var runningFavorite: Favorite? = null
+    private var connectionStarted = 0L
+    private var favoriteReport = ""
+    private var favoriteDisplay = ""
     private lateinit var mixerButton: Button
     private val favorites by lazy { Favorites(this) }
     private lateinit var favoriteRows: LinearLayout
@@ -374,7 +382,8 @@ class Studio : AppCompatActivity() {
         for (favorite in favorites.all()) {
             val destinations = favorite.pcs.map { it.name } + listOfNotNull(favorite.cast?.name,
                 "Bluetooth".takeIf { favorite.bluetooth })
-            val row = deviceRow("Favori", favorite.name, destinations.joinToString(" · ")) { playFavorite(favorite) }
+            val row = deviceRow("Favori", favorite.name, if (favorite.id == runningFavorite?.id) favoriteDisplay else destinations.joinToString(" · ")) { playFavorite(favorite) }
+            row.background = pressable(0xff293c30.toInt(), 15, border)
             row.addView(compactButton("⋯") { editFavorite(favorite) }.apply {
                 contentDescription = "Modifier ${favorite.name}"
                 textSize = 23f
@@ -462,15 +471,18 @@ class Studio : AppCompatActivity() {
         castButton.setOnClickListener { chooseCast { cast = it; castButton.text = it?.name ?: "Choisir un Cast" } }
         panel.addView(castButton, -1, -2)
         gap(panel, 8)
-        val bluetooth = CheckBox(this).apply {
-            text = getSystemService(AudioManager::class.java).bluetoothMediaOutputs().firstOrNull()?.let { "Bluetooth � ${it.productName}" } ?: "Sortie Bluetooth active"
-            background = pressable(ground, 12, border)
-            setTextColor(paper)
-            buttonTintList = ColorStateList.valueOf(accent)
-            isChecked = previous?.bluetooth == true
-            minHeight = dp(48)
+        var useBluetooth = previous?.bluetooth == true
+        val routeName = getSystemService(AudioManager::class.java).bluetoothMediaOutputs()
+            .firstOrNull()?.productName?.toString() ?: "Sortie Bluetooth active"
+        val btButton = compactButton(if (useBluetooth) routeName else "Choisir un Bluetooth") {}
+        btButton.setOnClickListener {
+            AlertDialog.Builder(this).setTitle("Sortie Bluetooth")
+                .setItems(arrayOf(routeName, "Sans Bluetooth")) { _, choice ->
+                    useBluetooth = choice == 0
+                    btButton.text = if (useBluetooth) routeName else "Choisir un Bluetooth"
+                }.show()
         }
-        panel.addView(bluetooth, -1, dp(48))
+        panel.addView(btButton, -1, -2)
         val dialog = AlertDialog.Builder(this).setTitle(if (previous == null) "Nouveau favori" else "Modifier le favori")
             .setView(ScrollView(this).apply { addView(panel) })
             .setNegativeButton("Annuler", null)
@@ -482,11 +494,11 @@ class Studio : AppCompatActivity() {
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val title = name.text.toString().trim()
             if (title.isEmpty()) { name.error = "Donnez un nom au favori."; return@setOnClickListener }
-            if (pcs.isEmpty() && cast == null && !bluetooth.isChecked) {
+            if (pcs.isEmpty() && cast == null && !useBluetooth) {
                 Toast.makeText(this, "Choisissez une destination.", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            val updated = Favorite(name = title, pcs = pcs.values.toList(), cast = cast, bluetooth = bluetooth.isChecked)
+            val updated = Favorite(name = title, pcs = pcs.values.toList(), cast = cast, bluetooth = useBluetooth)
             favorites.save(if (previous == null) favorites.all() + updated
                 else favorites.all().map { if (it.id == previous.id) updated.copy(id = previous.id) else it })
             renderFavorites()
@@ -505,6 +517,11 @@ class Studio : AppCompatActivity() {
     private fun playFavorite(favorite: Favorite) {
         if (awaitingConsent || pendingFavorite != null) return
         favoriteJob?.cancel()
+        runningFavorite = favorite
+        connectionStarted = SystemClock.elapsedRealtime()
+        favoriteReport = ""
+        favoriteDisplay = "Connexion en cours…"
+        renderFavorites()
         if (BroadcastService.url.isNotEmpty()) {
             startService(profileIntent(favorite).setAction(BroadcastService.PROFILE))
             connectFavorite(favorite, BroadcastService.url)
@@ -521,10 +538,12 @@ class Studio : AppCompatActivity() {
     private fun connectFavorite(favorite: Favorite, stream: String) {
         favoriteJob = lifecycleScope.launch {
             val castResult = async { connectCast(favorite.cast, stream) }
+            val knownPcs = pcPlayers.toList()
             val reports = withContext(Dispatchers.IO) {
                 if (favorite.pcs.isEmpty()) emptyList()
                 else {
-                    val online = runCatching { pcDiscovery.find() }.getOrDefault(emptyList()).associateBy { it.id }
+                    val online = knownPcs.associateBy { it.id }.toMutableMap()
+                    if (favorite.pcs.any { it.id !in online }) online.putAll(runCatching { pcDiscovery.find() }.getOrDefault(emptyList()).associateBy { it.id })
                     favorite.pcs.map { target ->
                         currentCoroutineContext().ensureActive()
                         if (stream != BroadcastService.url) return@map "Direct arrêté"
@@ -536,8 +555,8 @@ class Studio : AppCompatActivity() {
             castResult.await()?.let(reports::add)
             if (favorite.bluetooth && getSystemService(AudioManager::class.java).bluetoothMediaOutputs().isEmpty())
                 reports.add("Bluetooth non connecté")
-            if (reports.isNotEmpty() && stream == BroadcastService.url)
-                Toast.makeText(this@Studio, reports.joinToString("\n"), Toast.LENGTH_LONG).show()
+            favoriteReport = reports.filterNot { it.startsWith("Lecture lancée") }.joinToString(" · ")
+
         }
     }
 
@@ -676,8 +695,10 @@ class Studio : AppCompatActivity() {
             topMargin = dp(6)
             bottomMargin = dp(6)
         })
-        mixerButton = compactButton("Volumes par sortie") { showMixer() }
+        mixer = column()
+        mixerButton = compactButton("Volumes par sortie") { mixerExpanded = !mixerExpanded; render() }
         card.addView(mixerButton, -1, dp(48))
+        card.addView(mixer)
         gap(card, 8)
         parent.addView(card, -1, -2)
     }
@@ -687,7 +708,9 @@ class Studio : AppCompatActivity() {
         val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         row.addView(bar, LinearLayout.LayoutParams(0, dp(48), 1f))
         val mute = ImageButton(this).apply {
-            background = pressable(ground, 12, border)
+            background = null
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(15), dp(15), dp(15), dp(15))
             setColorFilter(accent)
             setOnClickListener {
                 val current = bar.progress
@@ -701,7 +724,7 @@ class Studio : AppCompatActivity() {
             if (mute.tag != silent) {
                 mute.tag = silent
                 mute.setImageResource(if (silent) R.drawable.muted else android.R.drawable.ic_lock_silent_mode_off)
-                mute.contentDescription = (if (silent) "R�tablir" else "Couper") + " � " + bar.contentDescription
+                mute.contentDescription = (if (silent) "Rétablir" else "Couper") + " · " + bar.contentDescription
             }
             mute.isEnabled = bar.isEnabled
             true
@@ -714,10 +737,13 @@ class Studio : AppCompatActivity() {
     }
 
     private fun showMixer() {
-        val content = column().apply { setPadding(dp(18), dp(6), dp(18), dp(12)) }
-        fun output(name: String, initial: Int, onVolume: (Int) -> Unit) {
+        val content = mixer
+        content.removeAllViews()
+        volumeRefresh.clear()
+        fun output(name: String, read: () -> Int, onVolume: (Int) -> Unit) {
             val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
             row.addView(label(name, 16, paper, "sans-serif-medium"), LinearLayout.LayoutParams(0, -2, 1f))
+            val initial = read()
             val value = label("$initial %", 14, accent)
             row.addView(value)
             content.addView(row)
@@ -738,6 +764,7 @@ class Studio : AppCompatActivity() {
                     }
                 })
             }
+            volumeRefresh.add { if (!bar.isPressed) { val current = read(); bar.progress = current; value.showText("$current %") } }
             content.addView(volumeControl(bar, name) { level ->
                 bar.progress = level
                 value.text = "$level %"
@@ -750,31 +777,28 @@ class Studio : AppCompatActivity() {
                 .setAction(action).putExtra(BroadcastService.VOLUME_PERCENT, percent))
         }
         BroadcastService.castVolumePercent?.let { volume ->
-            output(selectedCast()?.name ?: "Google Cast", volume) { serviceVolume(BroadcastService.SET_CAST_VOLUME, it) }
+            output(selectedCast()?.name ?: "Google Cast", { BroadcastService.castVolumePercent ?: volume }) { serviceVolume(BroadcastService.SET_CAST_VOLUME, it) }
         }
         (groupPanel.parent as? android.view.ViewGroup)?.removeView(groupPanel)
         content.addView(groupPanel)
         renderGroup(BroadcastService.castGroup)
         val bluetooth = getSystemService(AudioManager::class.java).bluetoothMediaOutputs()
         if (bluetooth.isNotEmpty())
-            output(bluetooth.joinToString(" · ") { it.productName.toString() }, if (BroadcastService.localAudioMuted) 0 else outputLevels.get("bluetooth")) {
+            output(bluetooth.joinToString(" · ") { it.productName.toString() }, { if (BroadcastService.localAudioMuted) 0 else outputLevels.get("bluetooth") }) {
                 serviceVolume(BroadcastService.SET_BLUETOOTH_VOLUME, it)
             }
         else {
             val audio = getSystemService(AudioManager::class.java)
             val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-            output("T�l�phone", audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max) {
+            output("Téléphone", { audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max }) {
                 audio.setStreamVolume(AudioManager.STREAM_MUSIC, (it * max + 50) / 100, 0)
             }
         }
         for (pc in pcPlayers.filter { it.signedOffers }) {
-            output(pc.name, outputLevels.get(pc.id)) { outputLevels.set(pc.id, it) }
+            output(pc.name, { outputLevels.get(pc.id) }) { outputLevels.set(pc.id, it) }
         }
         if (content.childCount == 0) content.addView(label("Aucune sortie disponible.", 15, muted))
-        val dialog = AlertDialog.Builder(this).setTitle("Volumes par sortie")
-            .setView(ScrollView(this).apply { addView(content) })
-            .setNegativeButton("Fermer", null).show()
-        dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
+
     }
 
     private fun showCalibration() {
@@ -1160,7 +1184,7 @@ class Studio : AppCompatActivity() {
         if (requestCode != 2) return
         awaitingConsent = false
         if (resultCode == RESULT_OK && data != null) {
-            captureDeadline = SystemClock.elapsedRealtime() + 5000
+            captureDeadline = SystemClock.elapsedRealtime() + 20000
             val start = pendingFavorite?.let(::profileIntent) ?: Intent(this, BroadcastService::class.java)
             startForegroundService(start.putExtra("consent", data))
         } else {
@@ -1180,9 +1204,30 @@ class Studio : AppCompatActivity() {
                 connectFavorite(launch, stream)
             } else if (SystemClock.elapsedRealtime() >= captureDeadline) pendingFavorite = null
         }
+        runningFavorite?.let { favorite ->
+            val btReady = !favorite.bluetooth || getSystemService(AudioManager::class.java).bluetoothMediaOutputs().isNotEmpty()
+            val pcReady = BroadcastService.calibrationStream()?.activePcIds().orEmpty()
+            val castReady = favorite.cast == null || (selectedCast()?.id == favorite.cast.id && BroadcastService.casting.startsWith("Lecture sur "))
+            val state = when {
+                !live && !awaitingConsent && pendingFavorite == null -> { runningFavorite = null; "" }
+                live && btReady && castReady && favorite.pcs.all { it.id in pcReady } -> "En direct · appareils connectés"
+                favoriteReport.isNotBlank() -> favoriteReport
+                SystemClock.elapsedRealtime() - connectionStarted > 30000 -> "En attente · " + (favorite.pcs.filter { it.id !in pcReady }.map { it.name } + listOfNotNull(favorite.cast?.name?.takeUnless { castReady }, "Bluetooth".takeUnless { btReady })).joinToString(" · ")
+                else -> "Connexion en cours…"
+            }
+            if (state != favoriteDisplay) { favoriteDisplay = state; renderFavorites() }
+        }
         val volume = BroadcastService.gainPercent
         val group = BroadcastService.castGroup
         volumeSlider.isEnabled = live
+        mixer.visibility = if (live && mixerExpanded) View.VISIBLE else View.GONE
+        mixerButton.showText(if (mixerExpanded) "Volumes par sortie   ▴" else "Volumes par sortie   ▾")
+        if (live && mixerExpanded) {
+            val key = listOf(selectedCast()?.id, BroadcastService.castVolumePercent != null, localOutputLabel.text,
+                pcPlayers.filter { it.signedOffers }.map { it.id to it.name }).toString()
+            if (key != mixerLayoutKey) { mixerLayoutKey = key; showMixer() }
+            volumeRefresh.forEach { it() }
+        } else mixerLayoutKey = ""
         mixerButton.visibility = if (live) View.VISIBLE else View.GONE
         syncButton.visibility = if (live) View.VISIBLE else View.GONE
         if (!draggingVolume && pendingVolume == null) {

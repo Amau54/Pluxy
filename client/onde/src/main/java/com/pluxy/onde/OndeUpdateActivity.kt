@@ -156,10 +156,7 @@ class OndeUpdateActivity : AppCompatActivity() {
 
     private fun download(info: OndeUpdates.Release) {
         if (busy) return
-        if (BroadcastService.active) {
-            setStatus("Arrêtez le direct avant la mise à jour.", "Télécharger et installer")
-            return
-        }
+        if (BroadcastService.active) stopService(Intent(this, BroadcastService::class.java))
         busy = true
         setStatus("Téléchargement…", "Installer", enabled = false)
         progress.isIndeterminate = true
@@ -187,10 +184,7 @@ class OndeUpdateActivity : AppCompatActivity() {
         val file = apk ?: return
         val info = release ?: return
         if (busy || phase != READY) return
-        if (BroadcastService.active) {
-            setStatus("Arrêtez le direct avant la mise à jour.", "Installer")
-            return
-        }
+        if (BroadcastService.active) stopService(Intent(this, BroadcastService::class.java))
         busy = true
         action.isEnabled = false
         lifecycleScope.launch {
