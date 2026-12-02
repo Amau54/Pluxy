@@ -94,7 +94,7 @@ internal class CastPlayback(private val savedDelay: (String) -> Int) {
     }
 
     fun update(current: CastSession?, url: String): String {
-        if (current != null && current.applicationMetadata?.applicationId == STREAMING_RECEIVER) {
+        if (current != null && (current.applicationMetadata?.applicationId ?: STREAMING_RECEIVER) == STREAMING_RECEIVER) {
             if (session !== current || sender == null) {
                 useSession(current)
                 val next = StreamingSender(current)

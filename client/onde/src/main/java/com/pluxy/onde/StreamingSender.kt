@@ -20,7 +20,7 @@ internal class StreamingSender(private val session: CastSession) : AutoCloseable
     private val namespace = "urn:x-cast:com.google.cast.webrtc"
     @Volatile private var port = 0
     @Volatile private var closed = false
-    @Volatile var status = "NÃ©gociation Cast Streamingâ€¦"
+    @Volatile var status = "Négociation Cast Streaming…"
         private set
     @Volatile private var lastFeedbackMs = 0L
     private var socket: DatagramSocket? = null
@@ -45,7 +45,7 @@ internal class StreamingSender(private val session: CastSession) : AutoCloseable
                 val answer = response.optJSONObject("answer")
                 val next = answer?.optInt("udpPort") ?: 0
                 if (next in 1..65535 && answer?.optJSONArray("sendIndexes")?.optInt(0, -1) == 0) port = next
-                else status = "Offre Cast Streaming refusÃ©e"
+                else status = "Offre Cast Streaming refusée"
                 android.util.Log.i("OndeStreaming", "ANSWER result=${response.optString("result")} accepted=${port != 0}")
             }
         }
@@ -54,8 +54,19 @@ internal class StreamingSender(private val session: CastSession) : AutoCloseable
             .put("targetDelay", delayMs).put("channels", 2).put("bitRate", 160000)
             .put("timeBase", "1/48000").put("aesKey", hex(key)).put("aesIvMask", hex(mask))
         val offer = JSONObject().put("castMode", "mirroring").put("supportedStreams", JSONArray().put(audio))
-        session.sendMessage(namespace, JSONObject().put("type", "OFFER").put("seqNum", request).put("offer", offer).toString())
-            .setResultCallback { if (!it.isSuccess) status = "NÃ©gociation Cast refusÃ©e (${it.statusCode})" }
+        val message = JSONObject().put("type", "OFFER").put("seqNum", request).put("offer", offer).toString()
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        for (retryAfter in listOf(0L, 500L, 1500L)) {
+            main.postDelayed({
+                if (!closed && port == 0) {
+                    android.util.Log.i("OndeStreaming", "Sending OFFER at +$retryAfter ms")
+                    runCatching { session.sendMessage(namespace, message).setResultCallback { result ->
+                        android.util.Log.i("OndeStreaming", "OFFER status=${result.statusCode}")
+                        if (!result.isSuccess) status = "Offre Cast refusée (${result.statusCode})"
+                    } }.onFailure { android.util.Log.w("OndeStreaming", "Cast offer failed", it) }
+                }
+            }, retryAfter)
+        }
     }
 
     private fun openSocket(): DatagramSocket {
@@ -124,7 +135,7 @@ internal class StreamingSender(private val session: CastSession) : AutoCloseable
                 octets += count
             }
             if (frame++ == 0) {
-                android.util.Log.i("OndeStreaming", "PremiÃ¨re trame UDP envoyÃ©e")
+                android.util.Log.i("OndeStreaming", "Première trame UDP envoyée")
             }
             status = when {
                 lastFeedbackMs == 0L -> "En attente du retour Cast"
