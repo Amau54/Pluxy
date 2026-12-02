@@ -155,7 +155,7 @@ internal object OndeUpdates {
     }
 
     @Suppress("DEPRECATION")
-    private fun installed(context: Context): PackageInfo =
+    internal fun installed(context: Context): PackageInfo =
         context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
 
     private fun certificates(info: PackageInfo): Set<String> =

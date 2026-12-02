@@ -61,6 +61,13 @@ class OndeUpdateActivity : AppCompatActivity() {
             setTextColor(0xffe0edd8.toInt())
             isAccessibilityHeading = true
         })
+        val installed = OndeUpdates.installed(this)
+        column.addView(TextView(this).apply {
+            text = "Version installée · ${installed.versionName.orEmpty().ifBlank { installed.longVersionCode.toString() }}"
+            textSize = 15f
+            setTextColor(0xffbccac1.toInt())
+            setPadding(0, dp(6), 0, 0)
+        })
         status = TextView(this).apply {
             textSize = 16f
             setTextColor(0xffbccac1.toInt())
