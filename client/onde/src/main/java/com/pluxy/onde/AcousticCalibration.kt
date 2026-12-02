@@ -32,17 +32,40 @@ internal class AcousticCalibration(context: Context, private val stream: LiveStr
     data class Reading(val target: Target, val latency: Int?, val correction: Int? = null)
 
     companion object {
+        // Choose among the actual Cast buffer settings. For each one, bring
+        // adjustable receivers to the earliest common reachable arrival time.
         fun compare(readings: List<Reading>): List<Reading> {
-            val reference = readings.firstOrNull { it.latency != null } ?: return readings
-            return readings.map { reading ->
-                if (reading === reference || reading.target.kind != Kind.PC || reading.latency == null) reading
-                else {
-                    val proposed = reading.target.delayMs + reference.latency!! - reading.latency
-                    val stepped = (proposed / 25.0).roundToInt() * 25
-                    if (stepped in -75..60000 && abs(stepped - reading.target.delayMs) > 25)
-                        reading.copy(correction = stepped) else reading
+            val valid = readings.filter { it.latency != null }
+            if (valid.size < 2) return readings
+            val cast = valid.firstOrNull { it.target.kind == Kind.CAST }
+            val candidates = if (cast == null) 0..0 else 0..LiveStream.MAX_DELAY_SEGMENTS
+            var best = readings
+            var bestSpread = Int.MAX_VALUE
+            var bestTime = Int.MAX_VALUE
+            for (segments in candidates) {
+                val castDelay = segments * 1024
+                fun baseline(r: Reading) = requireNotNull(r.latency) - r.target.delayMs
+                val time = valid.maxOf { baseline(it) + if (it.target.kind == Kind.CAST) castDelay else 0 }
+                val arrivals = mutableListOf<Int>()
+                val plan = readings.map { r ->
+                    if (r.latency == null) return@map r
+                    val desired = when (r.target.kind) {
+                        Kind.CAST -> castDelay
+                        Kind.BLUETOOTH -> 0
+                        Kind.PC -> ((time - baseline(r)) / 25.0).roundToInt().coerceIn(0, 2400) * 25
+                    }
+                    val change = abs(desired - r.target.delayMs) > 25
+                    arrivals.add(if (change) baseline(r) + desired else r.latency)
+                    r.copy(correction = desired.takeIf { change })
+                }
+                val spread = arrivals.max() - arrivals.min()
+                if (spread < bestSpread - 25 || (abs(spread - bestSpread) <= 25 && time < bestTime)) {
+                    best = plan
+                    bestSpread = spread
+                    bestTime = time
                 }
             }
+            return best
         }
     }
 

@@ -26,13 +26,15 @@ internal class CastPlayback(private val savedDelay: (String) -> Int) {
     var delaySegments = 0
         private set
     private fun mediaUrl(base: String): String {
-        val playlist = when (attempt) {
+        val playlist = when (format()) {
             0 -> "cast.m3u8"
             1 -> "live.m3u8"
-            else -> "live.aac"
+            else -> "cast-live.aac"
         }
         return base + playlist + if (delaySegments == 0) "" else "?delay=$delaySegments"
     }
+
+    private fun format() = if (delaySegments == 0) (attempt + 2) % 3 else attempt
 
     fun setDelay(url: String, segments: Int) {
         if (segments == delaySegments) return
@@ -136,9 +138,9 @@ internal class CastPlayback(private val savedDelay: (String) -> Int) {
         val info = MediaInfo.Builder(url)
             .setContentUrl(url)
             // Some Cast receivers select their HLS player from the LOAD MIME type.
-            .setContentType(if (index == 2) "audio/aac" else "application/x-mpegURL")
+            .setContentType(if (format() == 2) "audio/aac" else "application/x-mpegURL")
             .setStreamType(MediaInfo.STREAM_TYPE_LIVE)
-            .apply { if (index < 2) setHlsSegmentFormat(if (index == 0) HlsSegmentFormat.FMP4 else HlsSegmentFormat.AAC) }
+            .apply { if (format() < 2) setHlsSegmentFormat(if (format() == 0) HlsSegmentFormat.FMP4 else HlsSegmentFormat.AAC) }
             .setMetadata(MediaMetadata(MediaMetadata.MEDIA_TYPE_MUSIC_TRACK).apply {
                 putString(MediaMetadata.KEY_TITLE, "Pluxy Onde · Audio en direct")
             }).build()

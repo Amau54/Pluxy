@@ -806,6 +806,7 @@ class Studio : AppCompatActivity() {
     private fun showCalibration() {
         val stream = BroadcastService.calibrationStream() ?: return
         val audio = getSystemService(AudioManager::class.java)
+        val castId = selectedCast()?.id
         val targets = buildList {
             if (BroadcastService.casting.startsWith("Lecture sur ")) selectedCast()?.let {
                 add(AcousticCalibration.Target(it.name, AcousticCalibration.Kind.CAST, delayMs = BroadcastService.castDelaySegments * 1024))
@@ -839,13 +840,11 @@ class Studio : AppCompatActivity() {
         val kinds = mapOf(AcousticCalibration.Kind.CAST to "Cast",
             AcousticCalibration.Kind.BLUETOOTH to "Bluetooth", AcousticCalibration.Kind.PC to "Ordinateur")
         val readings = mutableMapOf<AcousticCalibration.Target, AcousticCalibration.Reading>()
-        val apply = compactButton("Appliquer le délai PC") { }
-        body.addView(apply, -1, dp(48))
         val dialog = AlertDialog.Builder(this).setTitle("Calibration au micro")
             .setView(ScrollView(this).apply { addView(body) })
             .setNegativeButton("Fermer", null)
             .setNeutralButton("Réglage manuel") { _, _ -> showSyncSettings() }
-            .setPositiveButton("Tout tester", null).create()
+            .setPositiveButton("Calibrer tout", null).create()
         dialog.setOnDismissListener { calibrationJob?.cancel() }
         dialog.show()
         dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
@@ -856,30 +855,16 @@ class Studio : AppCompatActivity() {
         var pass = 0
         lateinit var start: (List<AcousticCalibration.Target>) -> Unit
         fun renderRows() {
-            val compared = AcousticCalibration.compare(targets.mapNotNull { readings[it] })
-            val reference = compared.firstOrNull { it.latency != null }
-            val corrections = compared.filter { it.correction != null }
-            auto.isEnabled = !busy && targets.isNotEmpty()
+            auto.isEnabled = !busy && targets.size >= 2
             manual.isEnabled = !busy
-            apply.visibility = if (!busy && corrections.isNotEmpty()) View.VISIBLE else View.GONE
-            apply.setOnClickListener {
-                corrections.forEach { outputLevels.setDelay(requireNotNull(it.target.id), requireNotNull(it.correction)) }
-                Toast.makeText(this, "Synchronisation enregistrée.", Toast.LENGTH_SHORT).show()
-                dialog.dismiss()
-            }
             rows.removeAllViews()
             for (target in targets) {
-                val r = compared.firstOrNull { it.target == target }
+                val r = readings[target]
                 val detail = when {
                     target == testing -> if (pass == 3) "Vérification supplémentaire" else "Micro actif · mesure $pass/2"
                     r == null -> if (busy) "En attente" else "Toucher pour tester"
                     r.latency == null -> "Son non confirmé · retester"
-                    r === reference -> "${r.latency} ms · référence"
-                    r.correction != null -> "${r.latency} ms · correction ${signedMs(r.correction)}"
-                    else -> {
-                        val delta = r.latency - requireNotNull(reference?.latency)
-                        if (abs(delta) <= 35) "${r.latency} ms · aligné" else if (target.kind == AcousticCalibration.Kind.BLUETOOTH) "${r.latency} ms · écart ${signedMs(delta)} (sortie Android)" else "${r.latency} ms · écart ${signedMs(delta)}"
-                    }
+                    else -> "${r.latency} ms mesurés"
                 }
                 val click: (() -> Unit)? = if (busy) null else ({ start(listOf(target)) })
                 rows.addView(deviceRow(kinds.getValue(target.kind), target.name, detail, click))
@@ -897,20 +882,101 @@ class Studio : AppCompatActivity() {
             dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             calibrationJob = lifecycleScope.launch {
                 try {
-                    AcousticCalibration(this@Studio, stream).measure(chosen, { target, test ->
-                        handler.post {
-                            if (dialog.isShowing) {
-                                testing = target
-                                pass = test
-                                progress.progress = chosen.indexOf(target) * 2 + minOf(test, 2) - 1
-                                status.text = "Écoute de ${target.name}"
-                                renderRows()
+                    val engine = AcousticCalibration(this@Studio, stream)
+                    suspend fun scan(verify: Boolean, subset: List<AcousticCalibration.Target> = chosen) {
+                        val measured = subset.map { original ->
+                            when (original.kind) {
+                                AcousticCalibration.Kind.PC -> original.copy(delayMs = outputLevels.delay(requireNotNull(original.id)) ?: 0)
+                                AcousticCalibration.Kind.CAST -> original.copy(delayMs = BroadcastService.castDelaySegments * 1024)
+                                else -> original
                             }
                         }
-                    }, { reading ->
-                        handler.post { if (dialog.isShowing) { readings[reading.target] = reading; renderRows() } }
-                    })
-                    status.text = "Test terminé · touchez une sortie pour la retester."
+                        val gathered = mutableListOf<AcousticCalibration.Reading>()
+                        engine.measure(measured, { target, test ->
+                            handler.post {
+                                if (dialog.isShowing) {
+                                    val index = measured.indexOf(target)
+                                    testing = subset[index]
+                                    pass = test
+                                    progress.progress = index * 2 + minOf(test, 2) - 1
+                                    status.text = (if (verify) "Vérification · " else "Mesure · ") + target.name
+                                    renderRows()
+                                }
+                            }
+                        }, gathered::add)
+                        subset.zip(gathered).forEach { (target, reading) -> readings[target] = reading }
+                    }
+                    scan(false)
+                    if (chosen.size == 1) {
+                        status.text = "Mesure individuelle terminée."
+                    } else if (chosen.any { readings[it]?.latency == null }) {
+                        status.text = "Mesure incomplète. Relancez la calibration au point d’écoute."
+                    } else {
+                        val group = chosen.firstOrNull { it.kind == AcousticCalibration.Kind.CAST }
+                        val local = chosen.firstOrNull { it.kind == AcousticCalibration.Kind.BLUETOOTH }
+                        fun ensureRoutes() {
+                            check(BroadcastService.calibrationStream() === stream) { "Direct interrompu." }
+                            check(group == null || (selectedCast()?.id == castId &&
+                                BroadcastService.casting.startsWith("Lecture sur "))) { "Destination Cast modifiée." }
+                            check(local == null || (!BroadcastService.localAudioMuted &&
+                                audio.bluetoothMediaOutputs().any { it.id == local.device?.id })) { "Sortie Bluetooth modifiée." }
+                            val online = stream.activePcIds()
+                            check(chosen.none { it.kind == AcousticCalibration.Kind.PC && it.id !in online }) { "Un PC a quitté le direct." }
+                        }
+                        ensureRoutes()
+                        if (group != null && local != null) {
+                            var stalled = 0
+                            for (attempt in 1..5) {
+                                val before = requireNotNull(readings[group]?.latency)
+                                val gap = before - requireNotNull(readings[local]?.latency)
+                                val trim = (gap - 35).coerceAtMost(if (stalled == 0) 900 else 240)
+                                if (!stream.trimCastQueue(trim)) break
+                                status.text = "Ajustement du tampon Cast"
+                                delay(trim.toLong() + 1800)
+                                scan(true, listOf(group))
+                                val after = checkNotNull(readings[group]?.latency) { "Son Cast non confirmé après ajustement." }
+                                stalled = if (before - after < 80) stalled + 1 else 0
+                                if (stalled >= 2 || after > before + 250) break
+                            }
+                        }
+                        for (attempt in 1..2) {
+                            ensureRoutes()
+                            val current = chosen.map { readings.getValue(it) }
+                            if (current.any { it.latency == null }) break
+                            val changes = AcousticCalibration.compare(current).filter { it.correction != null }
+                            if (changes.isEmpty()) break
+                            for (r in changes) {
+                                val delayMs = requireNotNull(r.correction)
+                                when (r.target.kind) {
+                                    AcousticCalibration.Kind.PC -> outputLevels.setDelay(requireNotNull(r.target.id), delayMs)
+                                    AcousticCalibration.Kind.CAST -> startService(Intent(this@Studio, BroadcastService::class.java)
+                                        .setAction(BroadcastService.SET_CAST_DELAY)
+                                        .putExtra(BroadcastService.CAST_DELAY_SEGMENTS, delayMs / 1024))
+                                    else -> Unit
+                                }
+                            }
+                            status.text = "Réglages appliqués · stabilisation"
+                            delay(2200)
+                            val cast = changes.firstOrNull { it.target.kind == AcousticCalibration.Kind.CAST }
+                            if (cast != null) {
+                                check(kotlinx.coroutines.withTimeoutOrNull(45000) {
+                                    while (BroadcastService.castDelaySegments * 1024 != cast.correction ||
+                                        !BroadcastService.casting.startsWith("Lecture sur ")) delay(300)
+                                    true
+                                } == true) { "Le Cast n’a pas repris la lecture." }
+                            }
+                            scan(true)
+                        }
+                        ensureRoutes()
+                        val arrivals = chosen.mapNotNull { readings[it]?.latency }
+                        status.text = when {
+                            arrivals.size != chosen.size -> "Vérification incomplète au micro."
+                            arrivals.max() - arrivals.min() <= 35 -> "Sorties alignées · écart mesuré ${arrivals.max() - arrivals.min()} ms"
+                            chosen.any { it.kind == AcousticCalibration.Kind.BLUETOOTH } ->
+                                "Écart mesuré ${arrivals.max() - arrivals.min()} ms · Bluetooth piloté par Android."
+                            else -> "Écart résiduel au micro · ${arrivals.max() - arrivals.min()} ms"
+                        }
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {

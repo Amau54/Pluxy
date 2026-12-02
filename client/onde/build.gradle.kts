@@ -10,8 +10,8 @@ android {
         applicationId = "com.pluxy.onde"
         minSdk = 29
         targetSdk = 36
-        versionCode = 24
-        versionName = "1.23"
+        versionCode = 25
+        versionName = "1.24"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

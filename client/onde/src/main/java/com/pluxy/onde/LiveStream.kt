@@ -59,6 +59,20 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray, pr
     private data class Segment(val aac: ByteArray, val mp4: ByteArray)
     private val segments = LinkedHashMap<Long, Segment>()
     private var sequence = 0L
+    private val radioLock = Object()
+    private val radioFrames = arrayOfNulls<ByteArray>(64)
+    private var trimGeneration = 0L
+    private var discardUntil = 0L
+    private var castReaders = 0
+
+    fun trimCastQueue(milliseconds: Int): Boolean = synchronized(radioLock) {
+        if (castReaders == 0 || milliseconds < 80) return@synchronized false
+        discardUntil = radioSequence + milliseconds.coerceAtMost(2200) * 48 / 1024
+        trimGeneration++
+        true
+    }
+
+    private var radioSequence = 0L
     private val pending = ByteArrayOutputStream()
     private val frames = ArrayList<ByteArray>(48)
     @Volatile var ready = false
@@ -93,9 +107,13 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray, pr
     fun append(payload: ByteArray) {
         val size = payload.size + 7
         // AAC-LC, 48 kHz (index 3), two channels, one raw data block.
-        pending.write(byteArrayOf(-1, 0xf1.toByte(), 0x4c, (0x80 or (size shr 11)).toByte(),
-            (size shr 3).toByte(), ((size shl 5) or 31).toByte(), 0xfc.toByte()))
-        pending.write(payload)
+        val adts = byteArrayOf(-1, 0xf1.toByte(), 0x4c, (0x80 or (size shr 11)).toByte(),
+            (size shr 3).toByte(), ((size shl 5) or 31).toByte(), 0xfc.toByte()) + payload
+        synchronized(radioLock) {
+            radioFrames[(radioSequence++ % radioFrames.size).toInt()] = adts
+            radioLock.notifyAll()
+        }
+        pending.write(adts)
         frames.add(payload)
         if (frames.size < 48) return
         val segment = Segment(pending.toByteArray(), FragmentedAudio.segment(sequence, frames))
@@ -239,9 +257,14 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray, pr
                     }
                 }
             }
-            "live.aac" -> {
+            "live.aac", "cast-live.aac" -> {
                 reply("200 OK", "audio/aac", continuous = true)
-                if (method == "GET") { noteBrowser(); continuousAudio(out) }
+                if (method == "GET") {
+                    val cast = resource == "cast-live.aac"
+                    if (!cast) noteBrowser()
+                    synchronized(radioLock) { if (cast) castReaders++ }
+                    try { continuousAudio(out, cast) } finally { synchronized(radioLock) { if (cast) castReaders-- } }
+                }
             }
             "cast.m3u8" -> reply("200 OK", PLAYLIST_TYPE,
                 ("#EXTM3U\n#EXT-X-VERSION:7\n" +
@@ -275,14 +298,19 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray, pr
         }
     }
 
-    private fun continuousAudio(out: OutputStream) {
-        var next = synchronized(lock) { (sequence - 1).coerceAtLeast(0) }
+    private fun continuousAudio(out: OutputStream, cast: Boolean) {
+        var generation = synchronized(radioLock) { trimGeneration }
+        var next = synchronized(radioLock) { radioSequence }
         while (!server.isClosed) {
-            val bytes = synchronized(lock) {
-                while (next >= sequence && !server.isClosed) lock.wait()
+            val bytes = synchronized(radioLock) {
+                if (cast && generation != trimGeneration) {
+                    generation = trimGeneration
+                    next = maxOf(next, discardUntil)
+                }
+                while (next >= radioSequence && !server.isClosed) radioLock.wait()
                 if (server.isClosed) return
-                next = maxOf(next, segments.keys.first())
-                segments.getValue(next++).aac
+                next = maxOf(next, radioSequence - radioFrames.size)
+                requireNotNull(radioFrames[(next++ % radioFrames.size).toInt()])
             }
             out.write(bytes)
             out.flush()
@@ -305,6 +333,7 @@ internal class LiveStream(address: Inet4Address, private val page: ByteArray, pr
     override fun close() {
         cancelTone()
         server.close()
+        synchronized(radioLock) { radioLock.notifyAll() }
         synchronized(lock) { lock.notifyAll() }
         synchronized(pcmLock) { pcmLock.notifyAll() }
         synchronized(clients) { clients.forEach { runCatching { it.close() } } }
