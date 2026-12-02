@@ -61,7 +61,6 @@ class Studio : AppCompatActivity() {
     private lateinit var castLabel: TextView
     private lateinit var linkLabel: TextView
     private lateinit var localOutputLabel: TextView
-    private lateinit var favoritePcs: LinearLayout
     private val pcWorker = Executors.newSingleThreadExecutor()
     private val pcDiscovery by lazy { PcDiscovery(applicationContext) }
     private val pcPreferences by lazy { getSharedPreferences("onde_pc_favorites", MODE_PRIVATE) }
@@ -149,6 +148,7 @@ class Studio : AppCompatActivity() {
         gap(body, 24)
         addDestinations()
         initializeCast()
+        searchPcs()
         render()
     }
 
@@ -208,9 +208,6 @@ class Studio : AppCompatActivity() {
     private fun addDestinations() {
         body.addView(label("Destinations", 25, paper, "serif"))
         gap(body, 12)
-        favoritePcs = column()
-        body.addView(favoritePcs, -1, -2)
-        renderPcFavorites()
         route = MediaRouteButton(this)
         castLabel = destination("Google Cast", route) {
             when {
@@ -227,7 +224,12 @@ class Studio : AppCompatActivity() {
         gap(body, 8)
         val linkIcon = DeviceIcon(this, "Ordinateur", accent)
         linkLabel = destination("Ordinateur · Wi-Fi", linkIcon) {
-            showPcPicker()
+            val onlyPc = pcPlayers.singleOrNull()
+            if (onlyPc != null) connectPc(onlyPc)
+            else if (pcSearchRunning) searchPcs {
+                pcPlayers.singleOrNull()?.let(::connectPc) ?: showPcPicker()
+            }
+            else showPcPicker()
         }
         gap(body, 8)
         val bluetoothIcon = ImageView(this).apply {
@@ -250,7 +252,6 @@ class Studio : AppCompatActivity() {
                 pcSearchRunning = false
                 if (pcPlayers != found) {
                     pcPlayers = found
-                    renderPcFavorites()
                 }
                 val complete = onPcSearchComplete
                 onPcSearchComplete = null
@@ -311,12 +312,10 @@ class Studio : AppCompatActivity() {
             if (pcPlayers.isEmpty()) {
                 list.addView(label("Aucun PC détecté. Ouvrez Pluxy sur Windows.", 15, muted))
             }
-            for (pc in pcPlayers) {
+            for (pc in pcPlayers.sortedByDescending { pcPreferences.contains(it.id) }) {
                 val row = deviceRow("Ordinateur", pc.name, "Pluxy · Wi-Fi") {
                     dialog.dismiss()
-                    if (BroadcastService.url.isNotEmpty()) offerPc(pc)
-                    else playFavorite(Favorite(name = pc.name, pcs = listOf(Destination(pc.id, pc.name)),
-                        cast = selectedCast(), bluetooth = false))
+                    connectPc(pc)
                 }
                 val star = compactButton("☆") {}
                 fun updateStar() {
@@ -330,7 +329,6 @@ class Studio : AppCompatActivity() {
                     if (pcPreferences.contains(pc.id)) edit.remove(pc.id) else edit.putString(pc.id, pc.name)
                     edit.apply()
                     updateStar()
-                    renderPcFavorites()
                 }
                 row.addView(star, dp(48), dp(48))
                 list.addView(row, -1, -2)
@@ -367,9 +365,10 @@ class Studio : AppCompatActivity() {
         heading.addView(label("Favoris de diffusion", 22, paper, "serif").apply {
             isAccessibilityHeading = true
         }, LinearLayout.LayoutParams(0, -2, 1f))
-        heading.addView(compactButton("+ Favori") { editFavorite() }.apply {
+        heading.addView(compactButton("☆") { editFavorite() }.apply {
+            textSize = 23f
             contentDescription = "Nouveau favori de diffusion"
-        })
+        }, dp(48), dp(48))
         body.addView(heading)
         gap(body, 8)
         favoriteRows = column()
@@ -585,28 +584,10 @@ class Studio : AppCompatActivity() {
         } finally { mediaRouter.removeCallback(callback) }
     }
 
-    private fun renderPcFavorites() {
-        favoritePcs.removeAllViews()
-        for ((id, value) in pcPreferences.all.entries.sortedBy { it.value.toString().lowercase() }) {
-            val pc = pcPlayers.firstOrNull { it.id == id }
-            val name = pc?.name ?: value.toString()
-            val button = deviceRow("Ordinateur", name, if (pc == null) "Hors ligne" else "Envoyer le direct") {
-                if (pc == null) showPcPicker() else offerPc(pc)
-            }.apply {
-                background = pressable(0xff233a39.toInt(), 15, border)
-                setOnLongClickListener {
-                    AlertDialog.Builder(this@Studio).setTitle(name)
-                        .setNegativeButton("Annuler", null)
-                        .setPositiveButton("Retirer des favoris") { _, _ ->
-                            pcPreferences.edit().remove(id).apply()
-                            renderPcFavorites()
-                        }.show()
-                    true
-                }
-            }
-            favoritePcs.addView(button, -1, -2)
-            gap(favoritePcs, 8)
-        }
+    private fun connectPc(pc: PcDiscovery.Player) {
+        if (BroadcastService.url.isNotEmpty()) offerPc(pc)
+        else playFavorite(Favorite(name = pc.name, pcs = listOf(Destination(pc.id, pc.name)),
+            cast = selectedCast(), bluetooth = false))
     }
 
     private fun sendPc(pc: PcDiscovery.Player, url: String): String {
@@ -716,7 +697,7 @@ class Studio : AppCompatActivity() {
             background = null
             scaleType = ImageView.ScaleType.FIT_CENTER
             setPadding(dp(15), dp(15), dp(15), dp(15))
-            setColorFilter(accent)
+            setColorFilter(bar.progressTintList?.defaultColor ?: accent)
             setOnClickListener {
                 val current = bar.progress
                 if (current > 0) prefs.edit().putInt(key, current).apply()
@@ -741,23 +722,33 @@ class Studio : AppCompatActivity() {
         return row
     }
 
+    private val castTint = 0xffb6f2cf.toInt()
+    private val bluetoothTint = 0xffd5c7f5.toInt()
+    private val pcTint = 0xffa9dceb.toInt()
+    private val phoneTint = 0xffe6cc9d.toInt()
+
     private fun showMixer() {
         val content = mixer
         content.removeAllViews()
         volumeRefresh.clear()
-        fun output(name: String, read: () -> Int, onVolume: (Int) -> Unit) {
+        fun output(name: String, tint: Int, read: () -> Int, onVolume: (Int) -> Unit) {
+            val tile = column().apply {
+                background = shape(ground, 14)
+                setPadding(dp(13), dp(10), dp(7), dp(3))
+            }
+            content.addView(tile, -1, -2)
             val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-            row.addView(label(name, 16, paper, "sans-serif-medium"), LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(label(name, 16, tint, "sans-serif-medium"), LinearLayout.LayoutParams(0, -2, 1f))
             val initial = read()
-            val value = label("$initial %", 14, accent)
+            val value = label("$initial %", 14, tint)
             row.addView(value)
-            content.addView(row)
+            tile.addView(row)
             val bar = SeekBar(this).apply {
                 max = 100
                 progress = initial
                 keyProgressIncrement = 5
                 contentDescription = name
-                styleSlider()
+                styleSlider(tint)
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onStartTrackingTouch(bar: SeekBar) = Unit
                     override fun onStopTrackingTouch(bar: SeekBar) = Unit
@@ -770,37 +761,37 @@ class Studio : AppCompatActivity() {
                 })
             }
             volumeRefresh.add { if (!bar.isPressed) { val current = read(); bar.progress = current; value.showText("$current %") } }
-            content.addView(volumeControl(bar, name) { level ->
+            tile.addView(volumeControl(bar, name) { level ->
                 bar.progress = level
                 value.text = "$level %"
                 onVolume(level)
             })
-            gap(content, 10)
+            gap(content, 12)
         }
         fun serviceVolume(action: String, percent: Int) {
             if (BroadcastService.active) startService(Intent(this@Studio, BroadcastService::class.java)
                 .setAction(action).putExtra(BroadcastService.VOLUME_PERCENT, percent))
         }
         BroadcastService.castVolumePercent?.let { volume ->
-            output(selectedCast()?.name ?: "Google Cast", { BroadcastService.castVolumePercent ?: volume }) { serviceVolume(BroadcastService.SET_CAST_VOLUME, it) }
+            output(selectedCast()?.name ?: "Google Cast", castTint, { BroadcastService.castVolumePercent ?: volume }) { serviceVolume(BroadcastService.SET_CAST_VOLUME, it) }
         }
         (groupPanel.parent as? android.view.ViewGroup)?.removeView(groupPanel)
-        content.addView(groupPanel)
+        content.addView(groupPanel, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
         renderGroup(BroadcastService.castGroup)
         val bluetooth = getSystemService(AudioManager::class.java).bluetoothMediaOutputs()
         if (bluetooth.isNotEmpty())
-            output(bluetooth.joinToString(" · ") { it.productName.toString() }, { if (BroadcastService.localAudioMuted) 0 else outputLevels.get("bluetooth") }) {
+            output(bluetooth.joinToString(" · ") { it.productName.toString() }, bluetoothTint, { if (BroadcastService.localAudioMuted) 0 else outputLevels.get("bluetooth") }) {
                 serviceVolume(BroadcastService.SET_BLUETOOTH_VOLUME, it)
             }
         else {
             val audio = getSystemService(AudioManager::class.java)
             val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-            output("Téléphone", { audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max }) {
+            output("Téléphone", phoneTint, { audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max }) {
                 audio.setStreamVolume(AudioManager.STREAM_MUSIC, (it * max + 50) / 100, 0)
             }
         }
         for (pc in pcPlayers.filter { it.signedOffers }) {
-            output(pc.name, { outputLevels.get(pc.id) }) { outputLevels.set(pc.id, it) }
+            output(pc.name, pcTint, { outputLevels.get(pc.id) }) { outputLevels.set(pc.id, it) }
         }
         if (content.childCount == 0) content.addView(label("Aucune sortie disponible.", 15, muted))
 
@@ -1044,9 +1035,9 @@ class Studio : AppCompatActivity() {
             }.show()
     }
 
-    private fun SeekBar.styleSlider() {
+    private fun SeekBar.styleSlider(tint: Int = accent) {
         val colors = ColorStateList(arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
-            intArrayOf(0xff627a6c.toInt(), accent))
+            intArrayOf(0xff627a6c.toInt(), tint))
         progressTintList = colors
         thumbTintList = colors
         progressBackgroundTintList = ColorStateList.valueOf(border)
@@ -1072,7 +1063,7 @@ class Studio : AppCompatActivity() {
         private var dragging = false
         private var pending: Int? = null
         private var requestedUntil = 0L
-        private val value = label("", 14, accent, "monospace")
+        private val value = label("", 14, castTint, "monospace")
         private val send = Runnable {
             val percent = pending ?: return@Runnable
             pending = null
@@ -1086,7 +1077,7 @@ class Studio : AppCompatActivity() {
         private val slider = SeekBar(this@Studio).apply {
             max = 100
             keyProgressIncrement = 5
-            styleSlider()
+            styleSlider(castTint)
             contentDescription = "Volume de ${member.name}"
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onStartTrackingTouch(bar: SeekBar) { dragging = true }
@@ -1109,6 +1100,7 @@ class Studio : AppCompatActivity() {
             val header = LinearLayout(this@Studio).apply { gravity = Gravity.CENTER_VERTICAL }
             header.addView(label(member.name, 15, paper), LinearLayout.LayoutParams(0, -2, 1f))
             header.addView(value)
+            if (memberList.childCount > 0) gap(memberList, 10)
             memberList.addView(header, -1, -2)
             memberList.addView(volumeControl(slider, id) { level ->
                 slider.progress = level
@@ -1333,7 +1325,7 @@ class Studio : AppCompatActivity() {
         if (now >= nextPcSearch) searchPcs()
         val online = pcPlayers.size
         linkLabel.showText(when (online) {
-            0 -> "Rechercher un lecteur Pluxy"
+            0 -> if (pcSearchRunning) "Recherche sur le réseau…" else "Rechercher un lecteur Pluxy"
             1 -> pcPlayers.first().name
             else -> "$online PC disponibles"
         })
