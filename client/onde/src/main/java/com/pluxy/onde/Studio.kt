@@ -909,10 +909,13 @@ class Studio : AppCompatActivity() {
                         }, gathered::add)
                         subset.zip(gathered).forEach { (target, reading) -> readings[target] = reading }
                     }
+                    val castAndPc = chosen.any { it.kind == AcousticCalibration.Kind.CAST } &&
+                        chosen.any { it.kind == AcousticCalibration.Kind.PC }
+                    val adjustable = if (castAndPc) chosen.filter { it.kind != AcousticCalibration.Kind.BLUETOOTH } else chosen
                     scan(false)
                     if (chosen.size == 1) {
                         status.text = "Mesure individuelle terminée."
-                    } else if (chosen.any { readings[it]?.latency == null }) {
+                    } else if (adjustable.any { readings[it]?.latency == null }) {
                         status.text = "Mesure incomplète. Relancez la calibration au point d’écoute."
                     } else {
                         val group = chosen.firstOrNull { it.kind == AcousticCalibration.Kind.CAST }
@@ -927,7 +930,7 @@ class Studio : AppCompatActivity() {
                             check(chosen.none { it.kind == AcousticCalibration.Kind.PC && it.id !in online }) { "Un PC a quitté le direct." }
                         }
                         ensureRoutes()
-                        if (group != null && local != null) {
+                        if (!castAndPc && group != null && local != null) {
                             var stalled = 0
                             for (attempt in 1..5) {
                                 val before = requireNotNull(readings[group]?.latency)
@@ -942,9 +945,9 @@ class Studio : AppCompatActivity() {
                                 if (stalled >= 2 || after > before + 250) break
                             }
                         }
-                        for (attempt in 1..2) {
+                        for (attempt in 1..4) {
                             ensureRoutes()
-                            val current = chosen.map { readings.getValue(it) }
+                            val current = adjustable.map { readings.getValue(it) }
                             if (current.any { it.latency == null }) break
                             val changes = AcousticCalibration.compare(current, BroadcastService.castDelayStepMs).filter { it.correction != null }
                             if (changes.isEmpty()) break
@@ -968,12 +971,13 @@ class Studio : AppCompatActivity() {
                                     true
                                 } == true) { "Le Cast n’a pas repris la lecture." }
                             }
-                            scan(true)
+                            scan(true, adjustable)
                         }
                         ensureRoutes()
-                        val arrivals = chosen.mapNotNull { readings[it]?.latency }
+                        val arrivals = adjustable.mapNotNull { readings[it]?.latency }
                         status.text = when {
-                            arrivals.size != chosen.size -> "Vérification incomplète au micro."
+                            arrivals.size != adjustable.size -> "Vérification incomplète au micro."
+                            castAndPc -> "Cast et PC · écart mesuré ${arrivals.max() - arrivals.min()} ms"
                             arrivals.max() - arrivals.min() <= 35 -> "Sorties alignées · écart mesuré ${arrivals.max() - arrivals.min()} ms"
                             chosen.any { it.kind == AcousticCalibration.Kind.BLUETOOTH } ->
                                 "Écart mesuré ${arrivals.max() - arrivals.min()} ms · Bluetooth piloté par Android."

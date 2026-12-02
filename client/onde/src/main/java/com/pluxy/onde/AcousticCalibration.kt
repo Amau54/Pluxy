@@ -16,7 +16,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 internal class AcousticCalibration(context: Context, private val stream: LiveStream) {
     private val manager = context.getSystemService(AudioManager::class.java)
@@ -37,6 +36,8 @@ internal class AcousticCalibration(context: Context, private val stream: LiveStr
         fun compare(readings: List<Reading>, castStepMs: Int = 1024): List<Reading> {
             val valid = readings.filter { it.latency != null }
             if (valid.size < 2) return readings
+            val arrivalsNow = valid.map { requireNotNull(it.latency) }
+            if (arrivalsNow.max() - arrivalsNow.min() <= 10) return readings
             val cast = valid.firstOrNull { it.target.kind == Kind.CAST }
             val candidates = if (cast == null) 0..0 else 0..LiveStream.MAX_DELAY_SEGMENTS
             var best = readings
@@ -45,21 +46,25 @@ internal class AcousticCalibration(context: Context, private val stream: LiveStr
             for (segments in candidates) {
                 val castDelay = segments * castStepMs
                 fun baseline(r: Reading) = requireNotNull(r.latency) - r.target.delayMs
-                val time = valid.maxOf { baseline(it) + if (it.target.kind == Kind.CAST) castDelay else 0 }
+                val time = valid.maxOf { baseline(it) + when (it.target.kind) {
+                    Kind.CAST -> castDelay
+                    Kind.PC -> -75
+                    Kind.BLUETOOTH -> 0
+                } }
                 val arrivals = mutableListOf<Int>()
                 val plan = readings.map { r ->
                     if (r.latency == null) return@map r
                     val desired = when (r.target.kind) {
                         Kind.CAST -> castDelay
                         Kind.BLUETOOTH -> 0
-                        Kind.PC -> ((time - baseline(r)) / 25.0).roundToInt().coerceIn(0, 2400) * 25
+                        Kind.PC -> (time - baseline(r)).coerceIn(-75, 60000)
                     }
-                    val change = abs(desired - r.target.delayMs) >= 25
+                    val change = abs(desired - r.target.delayMs) > 10
                     arrivals.add(if (change) baseline(r) + desired else r.latency)
                     r.copy(correction = desired.takeIf { change })
                 }
                 val spread = arrivals.max() - arrivals.min()
-                if (spread < bestSpread - 25 || (abs(spread - bestSpread) <= 25 && time < bestTime)) {
+                if (spread < bestSpread || (spread == bestSpread && time < bestTime)) {
                     best = plan
                     bestSpread = spread
                     bestTime = time
@@ -80,20 +85,22 @@ internal class AcousticCalibration(context: Context, private val stream: LiveStr
                     status(target, 2)
                     val second = sample(mic, target)
                     android.util.Log.i("OndeCalibration", "${target.kind} measures=$first,$second ms")
-                    var average = confirmed(first, second)
+                    val tolerance = if (target.kind == Kind.BLUETOOTH) 100 else 25
+                    var average = confirmed(first, second, tolerance)
                     if (average == null && (first != null || second != null)) {
                         delay(240)
                         status(target, 3)
                         val third = sample(mic, target)
-                        average = confirmed(second, third) ?: confirmed(first, third)
+                        val nearest = listOfNotNull(first, second, third).sorted().zipWithNext().minByOrNull { it.second - it.first }
+                        average = nearest?.let { confirmed(it.first, it.second, tolerance) }
                     }
                     result(Reading(target, average))
                 }
             }
         }
 
-    private fun confirmed(a: Int?, b: Int?) =
-        if (a != null && b != null && abs(a - b) <= 100) (a + b) / 2 else null
+    private fun confirmed(a: Int?, b: Int?, tolerance: Int) =
+        if (a != null && b != null && abs(a - b) <= tolerance) (a + b) / 2 else null
 
     private suspend fun sample(mic: CalibrationMic, target: Target): Int? {
         return try {
