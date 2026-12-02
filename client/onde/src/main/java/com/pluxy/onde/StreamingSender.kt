@@ -69,6 +69,9 @@ internal class StreamingSender(private val session: CastSession) : AutoCloseable
         }
     }
 
+    private val negotiationStarted = android.os.SystemClock.elapsedRealtime()
+    fun negotiationTimedOut() = port == 0 && android.os.SystemClock.elapsedRealtime() - negotiationStarted >= 2500
+
     private fun openSocket(): DatagramSocket {
         val udp = DatagramSocket()
         socket = udp

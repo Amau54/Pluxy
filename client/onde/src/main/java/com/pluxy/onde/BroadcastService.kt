@@ -8,6 +8,9 @@ import android.media.projection.*
 import android.net.*
 import android.os.*
 import com.google.android.gms.cast.framework.*
+import androidx.mediarouter.media.MediaRouter
+import com.google.android.gms.cast.CastDevice
+import com.google.android.gms.cast.CastMediaControlIntent
 import java.net.Inet4Address
 
 class BroadcastService : Service() {
@@ -76,6 +79,41 @@ class BroadcastService : Service() {
     private var lastAudibleGain = 100
     private val levels by lazy { OutputLevels(this) }
     private var bluetoothEnabled = false
+    private val router by lazy { MediaRouter.getInstance(this) }
+    private val groupSearch = object : MediaRouter.Callback() {}
+    private var fallbackTarget: String? = null
+    private var fallbackDeadline = 0L
+
+    private fun recoverGroup(session: CastSession?, source: LiveStream) {
+        val context = castContext ?: return
+        val group = session?.castDevice
+        if (CastConfig.receiverId == STREAMING_RECEIVER && group != null &&
+            group.hasCapability(CastDevice.CAPABILITY_MULTIZONE_GROUP) &&
+            source.streamingSender?.negotiationTimedOut() == true) {
+            fallbackTarget = group.deviceId
+            fallbackDeadline = SystemClock.elapsedRealtime() + 12000
+            CastConfig.receiverId = CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID
+            context.sessionManager.endCurrentSession(true)
+            context.setReceiverApplicationId(CastConfig.receiverId)
+            context.mergedSelector?.let { router.addCallback(it, groupSearch, MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN) }
+            return
+        }
+        val target = fallbackTarget ?: return
+        if (context.sessionManager.currentCastSession == null) {
+            val selector = context.mergedSelector ?: return
+            val route = router.routes.firstOrNull {
+                it.isEnabled && it.matchesSelector(selector) &&
+                    it.extras?.let(CastDevice::getFromBundle)?.deviceId == target
+            }
+            if (route != null) {
+                router.selectRoute(route)
+                fallbackTarget = null
+            }
+        }
+        if (SystemClock.elapsedRealtime() >= fallbackDeadline) fallbackTarget = null
+        if (fallbackTarget == null) router.removeCallback(groupSearch)
+    }
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() { stopSelf() }
     }
@@ -95,6 +133,7 @@ class BroadcastService : Service() {
                     it.isConnected && (profileCast == null || profileCast == it.castDevice?.deviceId)
                 }
                 casting = cast.update(session, url)
+                recoverGroup(session, source)
                 castDelaySegments = cast.delaySegments
                 groupMixer.update(session?.castDevice)
                 castGroup = groupMixer.state
@@ -129,6 +168,8 @@ class BroadcastService : Service() {
     }
 
     private fun applyProfile(intent: Intent) {
+        fallbackTarget = null
+        router.removeCallback(groupSearch)
         cast.stop(url)
         profileCast = intent.getStringExtra(PROFILE_CAST)
         profileBluetooth = intent.getBooleanExtra(PROFILE_BLUETOOTH, false)
@@ -311,6 +352,7 @@ class BroadcastService : Service() {
         restoreLocalAudio()
         localAudioMuted = false
         main.removeCallbacksAndMessages(null)
+        router.removeCallback(groupSearch)
         cast.stop(url)
         groupMixer.close()
         projection?.unregisterCallback(projectionCallback)
