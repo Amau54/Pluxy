@@ -675,10 +675,11 @@ class Studio : AppCompatActivity() {
             pendingVolume = level
             sendVolume.run()
         })
-        groupPanel = column().apply { setPadding(0, dp(8), 0, 0) }
+        groupPanel = column().apply { background = shape(ground, 14); setPadding(dp(16), dp(10), dp(8), dp(4)) }
         groupStatus = label("", 13, muted).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
+        groupPanel.addView(label("Enceintes du groupe", 13, muted, "sans-serif-medium"))
         groupPanel.addView(groupStatus)
         memberList = column()
         groupPanel.addView(memberList)
@@ -691,14 +692,15 @@ class Studio : AppCompatActivity() {
             background = pressable(panel, 12, border)
             setOnClickListener { showCalibration() }
         }
-        card.addView(syncButton, LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = dp(6)
-            bottomMargin = dp(6)
-        })
         mixer = column()
         mixerButton = compactButton("Volumes par sortie") { mixerExpanded = !mixerExpanded; render() }
         card.addView(mixerButton, -1, dp(48))
         card.addView(mixer)
+        card.addView(syncButton, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(6)
+            bottomMargin = dp(6)
+        })
+
         gap(card, 8)
         parent.addView(card, -1, -2)
     }
@@ -837,7 +839,7 @@ class Studio : AppCompatActivity() {
         val kinds = mapOf(AcousticCalibration.Kind.CAST to "Cast",
             AcousticCalibration.Kind.BLUETOOTH to "Bluetooth", AcousticCalibration.Kind.PC to "Ordinateur")
         val readings = mutableMapOf<AcousticCalibration.Target, AcousticCalibration.Reading>()
-        val apply = compactButton("Appliquer la correction") { }
+        val apply = compactButton("Appliquer le délai PC") { }
         body.addView(apply, -1, dp(48))
         val dialog = AlertDialog.Builder(this).setTitle("Calibration au micro")
             .setView(ScrollView(this).apply { addView(body) })
@@ -876,7 +878,7 @@ class Studio : AppCompatActivity() {
                     r.correction != null -> "${r.latency} ms · correction ${signedMs(r.correction)}"
                     else -> {
                         val delta = r.latency - requireNotNull(reference?.latency)
-                        if (abs(delta) <= 35) "${r.latency} ms · aligné" else "${r.latency} ms · écart ${signedMs(delta)}"
+                        if (abs(delta) <= 35) "${r.latency} ms · aligné" else if (target.kind == AcousticCalibration.Kind.BLUETOOTH) "${r.latency} ms · écart ${signedMs(delta)} (sortie Android)" else "${r.latency} ms · écart ${signedMs(delta)}"
                     }
                 }
                 val click: (() -> Unit)? = if (busy) null else ({ start(listOf(target)) })
