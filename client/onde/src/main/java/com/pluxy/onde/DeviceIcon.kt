@@ -36,6 +36,13 @@ internal class DeviceIcon(context: Context, private val kind: String, color: Int
                 canvas.drawCircle(12f, 12f, 10f, paint)
                 canvas.drawPath(triangle, paint)
             }
+            "Bluetooth" -> {
+                canvas.drawLine(7f, 7f, 17f, 17f, paint)
+                canvas.drawLine(17f, 17f, 12f, 21f, paint)
+                canvas.drawLine(12f, 21f, 12f, 3f, paint)
+                canvas.drawLine(12f, 3f, 17f, 7f, paint)
+                canvas.drawLine(17f, 7f, 7f, 17f, paint)
+            }
             "Cast" -> {
                 canvas.drawLine(5f, 5f, 21f, 5f, paint)
                 canvas.drawLine(21f, 5f, 21f, 19f, paint)

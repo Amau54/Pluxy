@@ -26,7 +26,11 @@ internal class CastPlayback(private val savedDelay: (String) -> Int) {
     var delaySegments = 0
         private set
     private fun mediaUrl(base: String): String {
-        val playlist = if (attempt == 0) "cast.m3u8" else "live.m3u8"
+        val playlist = when (attempt) {
+            0 -> "cast.m3u8"
+            1 -> "live.m3u8"
+            else -> "live.aac"
+        }
         return base + playlist + if (delaySegments == 0) "" else "?delay=$delaySegments"
     }
 
@@ -99,8 +103,8 @@ internal class CastPlayback(private val savedDelay: (String) -> Int) {
         val timedOut = !playing && state != MediaStatus.PLAYER_STATE_PAUSED &&
             SystemClock.elapsedRealtime() - startedAt > 15000
         if (failed || idleError || timedOut) {
-            if (attempt == 0) {
-                load(current, url, 1)
+            if (attempt < if (delaySegments == 0) 2 else 1) {
+                load(current, url, attempt + 1)
                 return "Essai du format de repli…"
             }
             failed = true
@@ -132,15 +136,18 @@ internal class CastPlayback(private val savedDelay: (String) -> Int) {
         val info = MediaInfo.Builder(url)
             .setContentUrl(url)
             // Some Cast receivers select their HLS player from the LOAD MIME type.
-            .setContentType("application/x-mpegURL")
+            .setContentType(if (index == 2) "audio/aac" else "application/x-mpegURL")
             .setStreamType(MediaInfo.STREAM_TYPE_LIVE)
-            .setHlsSegmentFormat(if (index == 0) HlsSegmentFormat.FMP4 else HlsSegmentFormat.AAC)
+            .apply { if (index < 2) setHlsSegmentFormat(if (index == 0) HlsSegmentFormat.FMP4 else HlsSegmentFormat.AAC) }
             .setMetadata(MediaMetadata(MediaMetadata.MEDIA_TYPE_MUSIC_TRACK).apply {
                 putString(MediaMetadata.KEY_TITLE, "Pluxy Onde · Audio en direct")
             }).build()
         target.remoteMediaClient?.load(MediaLoadRequestData.Builder().setMediaInfo(info).setAutoplay(true).build())
             ?.setResultCallback { result ->
-                if (session === target && request == requestId && !result.status.isSuccess) failed = true
+                if (session === target && request == requestId && !result.status.isSuccess) {
+                    android.util.Log.i("OndeCast", "Load format=$index status=${result.status.statusCode}")
+                    failed = true
+                }
             }
     }
 

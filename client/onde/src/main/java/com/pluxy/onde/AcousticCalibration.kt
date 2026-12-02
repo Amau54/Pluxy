@@ -19,7 +19,11 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal class AcousticCalibration(context: Context, private val stream: LiveStream) {
-    private val micDevice = context.getSystemService(AudioManager::class.java)
+    private val manager = context.getSystemService(AudioManager::class.java)
+    private val micSource = if (android.media.audiofx.AutomaticGainControl.isAvailable()) MediaRecorder.AudioSource.MIC
+        else if (manager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true")
+        MediaRecorder.AudioSource.UNPROCESSED else MediaRecorder.AudioSource.VOICE_RECOGNITION
+    private val micDevice = manager
         .getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
 
     enum class Kind { CAST, BLUETOOTH, PC }
@@ -27,32 +31,46 @@ internal class AcousticCalibration(context: Context, private val stream: LiveStr
                       val delayMs: Int = 0, val device: AudioDeviceInfo? = null)
     data class Reading(val target: Target, val latency: Int?, val correction: Int? = null)
 
-    suspend fun measure(targets: List<Target>, status: (Int, Int, String) -> Unit): List<Reading> =
-        withContext(Dispatchers.IO) {
-            CalibrationMic(micDevice).use { mic ->
-                check(mic.ready()) { "Horloge du micro indisponible." }
-                val readings = targets.mapIndexed { index, target ->
-                    status(index, 1, target.name)
-                    val first = sample(mic, target)
-                    delay(240)
-                    status(index, 2, target.name)
-                    val second = if (first == null) null else sample(mic, target)
-                    val average = if (first != null && second != null && abs(first - second) <= 100)
-                        (first + second) / 2 else null
-                    Reading(target, average)
-                }
-                // Priority comes from the order shown in the calibration panel.
-                val reference = readings.firstOrNull { it.latency != null } ?: return@withContext readings
-                readings.map { reading ->
-                    if (reading === reference || reading.target.kind != Kind.PC || reading.latency == null) reading
-                    else {
-                        val proposed = reading.target.delayMs + reference.latency!! - reading.latency
-                        val stepped = (proposed / 25.0).roundToInt() * 25
-                        if (stepped in -75..60000) reading.copy(correction = stepped) else reading
-                    }
+    companion object {
+        fun compare(readings: List<Reading>): List<Reading> {
+            val reference = readings.firstOrNull { it.latency != null } ?: return readings
+            return readings.map { reading ->
+                if (reading === reference || reading.target.kind != Kind.PC || reading.latency == null) reading
+                else {
+                    val proposed = reading.target.delayMs + reference.latency!! - reading.latency
+                    val stepped = (proposed / 25.0).roundToInt() * 25
+                    if (stepped in -75..60000 && abs(stepped - reading.target.delayMs) > 25)
+                        reading.copy(correction = stepped) else reading
                 }
             }
         }
+    }
+
+    suspend fun measure(targets: List<Target>, status: (Target, Int) -> Unit, result: (Reading) -> Unit) =
+        withContext(Dispatchers.IO) {
+            CalibrationMic(micDevice, micSource).use { mic ->
+                check(mic.ready()) { "Horloge du micro indisponible." }
+                for (target in targets) {
+                    status(target, 1)
+                    val first = sample(mic, target)
+                    delay(240)
+                    status(target, 2)
+                    val second = sample(mic, target)
+                    android.util.Log.i("OndeCalibration", "${target.kind} measures=$first,$second ms")
+                    var average = confirmed(first, second)
+                    if (average == null && (first != null || second != null)) {
+                        delay(240)
+                        status(target, 3)
+                        val third = sample(mic, target)
+                        average = confirmed(second, third) ?: confirmed(first, third)
+                    }
+                    result(Reading(target, average))
+                }
+            }
+        }
+
+    private fun confirmed(a: Int?, b: Int?) =
+        if (a != null && b != null && abs(a - b) <= 100) (a + b) / 2 else null
 
     private suspend fun sample(mic: CalibrationMic, target: Target): Int? {
         return try {
@@ -61,7 +79,7 @@ internal class AcousticCalibration(context: Context, private val stream: LiveStr
                 val emission = stream.requestTone(target.id)
                 try {
                     val sent = withTimeoutOrNull(2500) { emission.sentAt.await() } ?: return null
-                    val wait = if (target.kind == Kind.CAST) 17000L else target.delayMs.coerceAtLeast(0) + 3600L
+                    val wait = if (target.kind == Kind.CAST) 25000L + target.delayMs else target.delayMs.coerceAtLeast(0) + 3600L
                     mic.measure(sent, wait)
                 } finally { stream.cancelTone() }
             }
@@ -75,25 +93,21 @@ internal class AcousticCalibration(context: Context, private val stream: LiveStr
     private suspend fun bluetooth(mic: CalibrationMic, device: AudioDeviceInfo): Int? {
         val format = AudioFormat.Builder().setSampleRate(CalibrationTone.SAMPLE_RATE)
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
-        val track = AudioTrack.Builder().setAudioFormat(format).setTransferMode(AudioTrack.MODE_STREAM)
+        val leadFrames = CalibrationTone.SAMPLE_RATE
+        val cue = ShortArray(leadFrames + CalibrationTone.samples.size)
+        for (i in 0 until leadFrames) cue[i] = CalibrationTone.warmup(i)
+        CalibrationTone.samples.copyInto(cue, leadFrames)
+        val track = AudioTrack.Builder().setAudioFormat(format).setTransferMode(AudioTrack.MODE_STATIC)
+            .setBufferSizeInBytes(cue.size * 2)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                 .setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE).build()).build()
         try {
-            if (!track.setPreferredDevice(device)) return null
-            val silence = ShortArray(1024)
+            if (!track.setPreferredDevice(device) || track.write(cue, 0, cue.size) != cue.size) return null
+            val sent = System.nanoTime() + 1000000000L
             track.play()
-            track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
-            repeat(8) {
-                if (track.routedDevice?.id != device.id) {
-                    track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
-                    delay(45)
-                }
-            }
+            delay(180)
             if (track.routedDevice?.id != device.id) return null
-            val sent = System.nanoTime()
-            val tone = CalibrationTone.samples
-            if (track.write(tone, 0, tone.size, AudioTrack.WRITE_BLOCKING) != tone.size) return null
-            return mic.measure(sent, 3000)
+            return mic.measure(sent, 4200)
         } finally {
             runCatching { track.stop() }
             track.release()
@@ -102,7 +116,7 @@ internal class AcousticCalibration(context: Context, private val stream: LiveStr
 }
 
 @SuppressLint("MissingPermission")
-private class CalibrationMic(micDevice: AudioDeviceInfo?) : AutoCloseable {
+private class CalibrationMic(micDevice: AudioDeviceInfo?, source: Int) : AutoCloseable {
     private val rate = CalibrationTone.MIC_RATE
     private val nanos = 1000000000L
     private val lock = Any()
@@ -110,10 +124,13 @@ private class CalibrationMic(micDevice: AudioDeviceInfo?) : AutoCloseable {
     private var frame = 0L
     private var clock = 0L
     @Volatile private var running = true
-    private val recorder = AudioRecord(MediaRecorder.AudioSource.MIC, rate, AudioFormat.CHANNEL_IN_MONO,
+    private val recorder = AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO,
         AudioFormat.ENCODING_PCM_16BIT, maxOf(4096, AudioRecord.getMinBufferSize(
             rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2))
 
+    private val gainControl = if (source == MediaRecorder.AudioSource.MIC) runCatching {
+        android.media.audiofx.AutomaticGainControl.create(recorder.audioSessionId)?.also { it.enabled = true }
+    }.getOrNull() else null
     private val thread: Thread
 
     init {
@@ -123,6 +140,7 @@ private class CalibrationMic(micDevice: AudioDeviceInfo?) : AutoCloseable {
             recorder.startRecording()
             check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Micro indisponible." }
         } catch (error: Exception) {
+            gainControl?.release()
             recorder.release()
             throw error
         }
@@ -155,32 +173,37 @@ private class CalibrationMic(micDevice: AudioDeviceInfo?) : AutoCloseable {
 
     private fun snapshot(from: Long): Snapshot? = synchronized(lock) {
         val start = maxOf(0, frame - history.size, (from - clock) * rate / nanos)
-        val count = minOf(frame - start, rate.toLong()).toInt()
-        if (count < rate / 6) return@synchronized null
+        val count = minOf(frame - start, rate * 2L).toInt()
+        if (count < rate * (CalibrationTone.LENGTH_MS + 110) / 1000) return@synchronized null
         Snapshot(clock + start * nanos / rate, ShortArray(count) { history[((start + it) % history.size).toInt()] })
     }
 
     suspend fun measure(sent: Long, timeout: Long): Int? = withTimeoutOrNull(timeout) {
         var from = sent
-        while (running) {
-            val section = snapshot(from)
-            if (section != null) {
-                val index = CalibrationTone.detect(section.pcm)
-                if (index != null) {
-                    val milliseconds = (section.time + index * nanos / rate - sent) / 1000000
-                    if (milliseconds >= 0) return@withTimeoutOrNull milliseconds.toInt()
+        var peak = 0
+        try {
+            while (running) {
+                val section = snapshot(from)
+                if (section != null) {
+                    peak = maxOf(peak, section.pcm.maxOf { abs(it.toInt()) })
+                    val index = CalibrationTone.detect(section.pcm)
+                    if (index != null) {
+                        val milliseconds = (section.time + index * nanos / rate - sent) / 1000000
+                        if (milliseconds >= 0) return@withTimeoutOrNull milliseconds.toInt()
+                    }
+                    from = maxOf(from, section.time + section.pcm.size * nanos / rate - ((CalibrationTone.LENGTH_MS + 110) * 1000000L))
                 }
-                from = maxOf(from, section.time + section.pcm.size * nanos / rate - 160000000)
+                delay(175)
             }
-            delay(175)
-        }
-        null
+            null
+        } finally { android.util.Log.d("OndeCalibration", "Mic peak=$peak") }
     }
 
     override fun close() {
         running = false
         runCatching { recorder.stop() }
         thread.join(500)
+        gainControl?.release()
         recorder.release()
     }
 }

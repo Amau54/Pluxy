@@ -615,6 +615,8 @@ class Studio : AppCompatActivity() {
         if (now < nextOutputCheck) return
         nextOutputCheck = now + 1000
         val bluetooth = getSystemService(AudioManager::class.java).bluetoothMediaOutputs()
+        val route = bluetooth.firstOrNull()?.productName?.toString() ?: "téléphone"
+        phoneAudioButton.showText(if (BroadcastService.localAudioMuted) "Activer le son · $route" else "Couper le son · $route")
         localOutputLabel.showText(when {
             bluetooth.any { it.type == AudioDeviceInfo.TYPE_BLE_BROADCAST } -> "Partage audio Bluetooth actif"
             bluetooth.isNotEmpty() -> bluetooth.map { it.productName.toString() }.distinct().joinToString(" · ")
@@ -678,12 +680,12 @@ class Studio : AppCompatActivity() {
         groupPanel.addView(memberList)
         card.addView(groupPanel, -1, -2)
         syncButton = Button(this).apply {
-            text = "Synchronisation"
+            text = "Calibrer au micro"
             isAllCaps = false
             setTextColor(accent)
             minimumHeight = dp(48)
             background = pressable(panel, 12, border)
-            setOnClickListener { showSyncSettings() }
+            setOnClickListener { showCalibration() }
         }
         card.addView(syncButton, LinearLayout.LayoutParams(-1, -2).apply {
             topMargin = dp(6)
@@ -763,7 +765,7 @@ class Studio : AppCompatActivity() {
         val audio = getSystemService(AudioManager::class.java)
         val targets = buildList {
             if (BroadcastService.casting.startsWith("Lecture sur ")) selectedCast()?.let {
-                add(AcousticCalibration.Target(it.name, AcousticCalibration.Kind.CAST))
+                add(AcousticCalibration.Target(it.name, AcousticCalibration.Kind.CAST, delayMs = BroadcastService.castDelaySegments * 1024))
             }
             if (!BroadcastService.localAudioMuted) audio.bluetoothMediaOutputs().firstOrNull()?.let {
                 add(AcousticCalibration.Target(it.productName.toString(), AcousticCalibration.Kind.BLUETOOTH, device = it))
@@ -793,80 +795,95 @@ class Studio : AppCompatActivity() {
         body.addView(progress, -1, dp(8))
         val kinds = mapOf(AcousticCalibration.Kind.CAST to "Cast",
             AcousticCalibration.Kind.BLUETOOTH to "Bluetooth", AcousticCalibration.Kind.PC to "Ordinateur")
-        for (target in targets) {
-            rows.addView(deviceRow(kinds.getValue(target.kind), target.name, "Prêt pour le test"))
-            gap(rows, 8)
-        }
+        val readings = mutableMapOf<AcousticCalibration.Target, AcousticCalibration.Reading>()
+        val apply = compactButton("Appliquer la correction") { }
+        body.addView(apply, -1, dp(48))
         val dialog = AlertDialog.Builder(this).setTitle("Calibration au micro")
             .setView(ScrollView(this).apply { addView(body) })
             .setNegativeButton("Fermer", null)
-            .setPositiveButton("Lancer les tests", null).create()
+            .setNeutralButton("Réglage manuel") { _, _ -> showSyncSettings() }
+            .setPositiveButton("Tout tester", null).create()
         dialog.setOnDismissListener { calibrationJob?.cancel() }
         dialog.show()
         dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
-        val action = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-        action.isEnabled = targets.isNotEmpty()
-        action.setOnClickListener {
-            if (BroadcastService.calibrationStream() !== stream) return@setOnClickListener
-            action.isEnabled = false
+        val auto = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        val manual = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+        var busy = false
+        var testing: AcousticCalibration.Target? = null
+        var pass = 0
+        lateinit var start: (List<AcousticCalibration.Target>) -> Unit
+        fun renderRows() {
+            val compared = AcousticCalibration.compare(targets.mapNotNull { readings[it] })
+            val reference = compared.firstOrNull { it.latency != null }
+            val corrections = compared.filter { it.correction != null }
+            auto.isEnabled = !busy && targets.isNotEmpty()
+            manual.isEnabled = !busy
+            apply.visibility = if (!busy && corrections.isNotEmpty()) View.VISIBLE else View.GONE
+            apply.setOnClickListener {
+                corrections.forEach { outputLevels.setDelay(requireNotNull(it.target.id), requireNotNull(it.correction)) }
+                Toast.makeText(this, "Synchronisation enregistrée.", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+            rows.removeAllViews()
+            for (target in targets) {
+                val r = compared.firstOrNull { it.target == target }
+                val detail = when {
+                    target == testing -> if (pass == 3) "Vérification supplémentaire" else "Micro actif · mesure $pass/2"
+                    r == null -> if (busy) "En attente" else "Toucher pour tester"
+                    r.latency == null -> "Son non confirmé · retester"
+                    r === reference -> "${r.latency} ms · référence"
+                    r.correction != null -> "${r.latency} ms · correction ${signedMs(r.correction)}"
+                    else -> {
+                        val delta = r.latency - requireNotNull(reference?.latency)
+                        if (abs(delta) <= 35) "${r.latency} ms · aligné" else "${r.latency} ms · écart ${signedMs(delta)}"
+                    }
+                }
+                val click: (() -> Unit)? = if (busy) null else ({ start(listOf(target)) })
+                rows.addView(deviceRow(kinds.getValue(target.kind), target.name, detail, click))
+                gap(rows, 8)
+            }
+        }
+        start = runTests@{ chosen ->
+            if (busy || BroadcastService.calibrationStream() !== stream) return@runTests
+            busy = true
+            chosen.forEach { readings.remove(it) }
+            renderRows()
+            progress.max = chosen.size * 2
             progress.progress = 0
             progress.visibility = View.VISIBLE
-            status.text = "Micro actif · sons tests en cours"
+            dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             calibrationJob = lifecycleScope.launch {
                 try {
-                    val results = AcousticCalibration(this@Studio, stream).measure(targets) { index, test, name ->
+                    AcousticCalibration(this@Studio, stream).measure(chosen, { target, test ->
                         handler.post {
                             if (dialog.isShowing) {
-                                status.text = "Micro actif · $name · test $test/2"
-                                progress.progress = index * 2 + test - 1
+                                testing = target
+                                pass = test
+                                progress.progress = chosen.indexOf(target) * 2 + minOf(test, 2) - 1
+                                status.text = "Écoute de ${target.name}"
+                                renderRows()
                             }
                         }
-                    }
-                    val reference = results.firstOrNull { it.latency != null }
-                    progress.progress = progress.max
-                    rows.removeAllViews()
-                    status.text = reference?.let { "Référence · ${it.target.name}" }
-                        ?: "Mesures incertaines. Rapprochez le téléphone et réessayez."
-                    for (result in results) {
-                        val delta = result.latency?.let { value -> reference?.latency?.let { value - it } }
-                        val detail = when {
-                            result.latency == null -> "Son test non confirmé"
-                            result === reference -> "${result.latency} ms · référence"
-                            result.correction != null -> "${result.latency} ms · réglage proposé ${signedMs(result.correction)}"
-                            abs(delta ?: 0) <= 35 -> "${result.latency} ms · aligné"
-                            else -> "${result.latency} ms · écart ${signedMs(delta ?: 0)} non compensable"
-                        }
-                        rows.addView(deviceRow(kinds.getValue(result.target.kind), result.target.name, detail))
-                        gap(rows, 8)
-                    }
-                    val corrections = results.filter { it.correction != null && it.target.id != null }
-                    if (corrections.isEmpty()) {
-                        action.text = "Recommencer"
-                        action.isEnabled = true
-                    } else {
-                        action.text = "Appliquer"
-                        action.isEnabled = true
-                        action.setOnClickListener {
-                            corrections.forEach { outputLevels.setDelay(requireNotNull(it.target.id), requireNotNull(it.correction)) }
-                            Toast.makeText(this@Studio, "Synchronisation enregistrée.", Toast.LENGTH_SHORT).show()
-                            dialog.dismiss()
-                        }
-                    }
+                    }, { reading ->
+                        handler.post { if (dialog.isShowing) { readings[reading.target] = reading; renderRows() } }
+                    })
+                    status.text = "Test terminé · touchez une sortie pour la retester."
                 } catch (cancelled: CancellationException) {
-                    if (dialog.isShowing) {
-                        status.text = "Calibration interrompue."
-                        action.isEnabled = true
-                    }
                     throw cancelled
                 } catch (error: Exception) {
                     status.text = error.localizedMessage ?: "Calibration interrompue."
-                    action.isEnabled = true
                 } finally {
+                    busy = false
+                    testing = null
                     stream.cancelTone()
+                    dialog.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     progress.visibility = View.GONE
+                    if (dialog.isShowing) renderRows()
                 }
             }
         }
+        renderRows()
+        auto.setOnClickListener { start(targets) }
     }
 
     private fun signedMs(value: Int) = if (value > 0) "+$value ms" else "$value ms"
@@ -874,7 +891,7 @@ class Studio : AppCompatActivity() {
     private fun showSyncSettings() {
         val dialog = AlertDialog.Builder(this).setTitle("Synchroniser les sorties")
             .setNegativeButton("Fermer", null)
-            .setNeutralButton("Calibrer au micro") { _, _ -> showCalibration() }
+
         val pc = "PC · Synchronisation dans le lecteur Wi-Fi."
         if (BroadcastService.castVolumePercent == null) {
             dialog.setMessage("$pc\nCast · Connectez un récepteur.")
@@ -1150,7 +1167,6 @@ class Studio : AppCompatActivity() {
         mixerButton.visibility = if (live) View.VISIBLE else View.GONE
         syncButton.visibility = if (live) View.VISIBLE else View.GONE
         phoneAudioButton.visibility = if (live) View.VISIBLE else View.GONE
-        phoneAudioButton.showText(if (BroadcastService.localAudioMuted) "Rétablir le son du téléphone" else "Couper le son du téléphone")
         if (!draggingVolume && pendingVolume == null) {
             volumeSlider.progress = volume
             volumeValue.showText("$volume %")
