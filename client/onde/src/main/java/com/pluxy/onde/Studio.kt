@@ -53,13 +53,10 @@ class Studio : AppCompatActivity() {
     private lateinit var feedback: TextView
     private lateinit var volumeSlider: SeekBar
     private lateinit var volumeValue: TextView
-    private lateinit var groupButton: Button
     private lateinit var syncButton: Button
-    private lateinit var phoneAudioButton: Button
     private lateinit var groupPanel: LinearLayout
     private lateinit var groupStatus: TextView
     private lateinit var memberList: LinearLayout
-    private var expandedGroup: String? = null
     private val memberRows = linkedMapOf<String, MemberRow>()
     private lateinit var castLabel: TextView
     private lateinit var linkLabel: TextView
@@ -466,11 +463,14 @@ class Studio : AppCompatActivity() {
         panel.addView(castButton, -1, -2)
         gap(panel, 8)
         val bluetooth = CheckBox(this).apply {
-            text = "Utiliser la sortie Bluetooth active"
+            text = getSystemService(AudioManager::class.java).bluetoothMediaOutputs().firstOrNull()?.let { "Bluetooth � ${it.productName}" } ?: "Sortie Bluetooth active"
+            background = pressable(ground, 12, border)
+            setTextColor(paper)
+            buttonTintList = ColorStateList.valueOf(accent)
             isChecked = previous?.bluetooth == true
             minHeight = dp(48)
         }
-        panel.addView(bluetooth)
+        panel.addView(bluetooth, -1, dp(48))
         val dialog = AlertDialog.Builder(this).setTitle(if (previous == null) "Nouveau favori" else "Modifier le favori")
             .setView(ScrollView(this).apply { addView(panel) })
             .setNegativeButton("Annuler", null)
@@ -568,13 +568,10 @@ class Studio : AppCompatActivity() {
         for ((id, value) in pcPreferences.all.entries.sortedBy { it.value.toString().lowercase() }) {
             val pc = pcPlayers.firstOrNull { it.id == id }
             val name = pc?.name ?: value.toString()
-            val button = Button(this).apply {
-                text = if (pc == null) "$name · Hors ligne" else "$name · Envoyer"
-                isAllCaps = false
-                setTextColor(if (pc == null) muted else accent)
-                background = pressable(panel, 12, border)
-                minimumHeight = dp(48)
-                setOnClickListener { if (pc == null) showPcPicker() else offerPc(pc) }
+            val button = deviceRow("Ordinateur", name, if (pc == null) "Hors ligne" else "Envoyer le direct") {
+                if (pc == null) showPcPicker() else offerPc(pc)
+            }.apply {
+                background = pressable(0xff233a39.toInt(), 15, border)
                 setOnLongClickListener {
                     AlertDialog.Builder(this@Studio).setTitle(name)
                         .setNegativeButton("Annuler", null)
@@ -615,8 +612,6 @@ class Studio : AppCompatActivity() {
         if (now < nextOutputCheck) return
         nextOutputCheck = now + 1000
         val bluetooth = getSystemService(AudioManager::class.java).bluetoothMediaOutputs()
-        val route = bluetooth.firstOrNull()?.productName?.toString() ?: "téléphone"
-        phoneAudioButton.showText(if (BroadcastService.localAudioMuted) "Activer le son · $route" else "Couper le son · $route")
         localOutputLabel.showText(when {
             bluetooth.any { it.type == AudioDeviceInfo.TYPE_BLE_BROADCAST } -> "Partage audio Bluetooth actif"
             bluetooth.isNotEmpty() -> bluetooth.map { it.productName.toString() }.distinct().joinToString(" · ")
@@ -657,20 +652,10 @@ class Studio : AppCompatActivity() {
                 }
             })
         }
-        card.addView(volumeSlider, -1, dp(48))
-        groupButton = Button(this).apply {
-            isAllCaps = false
-            setTextColor(accent)
-            minimumHeight = dp(48)
-            background = pressable(ground, 12, border)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            setOnClickListener {
-                val group = BroadcastService.castGroup ?: return@setOnClickListener
-                expandedGroup = if (expandedGroup == group.name) null else group.name
-                renderGroup(group)
-            }
-        }
-        card.addView(groupButton, -1, -2)
+        card.addView(volumeControl(volumeSlider, "general") { level ->
+            pendingVolume = level
+            sendVolume.run()
+        })
         groupPanel = column().apply { setPadding(0, dp(8), 0, 0) }
         groupStatus = label("", 13, muted).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
@@ -678,7 +663,7 @@ class Studio : AppCompatActivity() {
         groupPanel.addView(groupStatus)
         memberList = column()
         groupPanel.addView(memberList)
-        card.addView(groupPanel, -1, -2)
+
         syncButton = Button(this).apply {
             text = "Calibrer au micro"
             isAllCaps = false
@@ -691,23 +676,41 @@ class Studio : AppCompatActivity() {
             topMargin = dp(6)
             bottomMargin = dp(6)
         })
-        phoneAudioButton = Button(this).apply {
-            isAllCaps = false
-            setTextColor(accent)
-            minimumHeight = dp(48)
-            background = pressable(panel, 12, border)
-            setOnClickListener {
-                if (BroadcastService.active) startService(Intent(this@Studio, BroadcastService::class.java)
-                    .setAction(BroadcastService.TOGGLE_LOCAL_AUDIO))
-            }
-        }
-        card.addView(phoneAudioButton, LinearLayout.LayoutParams(-1, -2).apply {
-            bottomMargin = dp(6)
-        })
         mixerButton = compactButton("Volumes par sortie") { showMixer() }
         card.addView(mixerButton, -1, dp(48))
         gap(card, 8)
         parent.addView(card, -1, -2)
+    }
+
+    private fun volumeControl(bar: SeekBar, key: String, change: (Int) -> Unit): LinearLayout {
+        val prefs = getSharedPreferences("mute_restore", MODE_PRIVATE)
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        row.addView(bar, LinearLayout.LayoutParams(0, dp(48), 1f))
+        val mute = ImageButton(this).apply {
+            background = pressable(ground, 12, border)
+            setColorFilter(accent)
+            setOnClickListener {
+                val current = bar.progress
+                if (current > 0) prefs.edit().putInt(key, current).apply()
+                change(if (current > 0) 0 else prefs.getInt(key, 35))
+            }
+        }
+        row.addView(mute, dp(48), dp(48))
+        val observer = android.view.ViewTreeObserver.OnPreDrawListener {
+            val silent = bar.progress == 0
+            if (mute.tag != silent) {
+                mute.tag = silent
+                mute.setImageResource(if (silent) R.drawable.muted else android.R.drawable.ic_lock_silent_mode_off)
+                mute.contentDescription = (if (silent) "R�tablir" else "Couper") + " � " + bar.contentDescription
+            }
+            mute.isEnabled = bar.isEnabled
+            true
+        }
+        row.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) { v.viewTreeObserver.addOnPreDrawListener(observer) }
+            override fun onViewDetachedFromWindow(v: View) { if (v.viewTreeObserver.isAlive) v.viewTreeObserver.removeOnPreDrawListener(observer) }
+        })
+        return row
     }
 
     private fun showMixer() {
@@ -735,7 +738,11 @@ class Studio : AppCompatActivity() {
                     }
                 })
             }
-            content.addView(bar, -1, dp(48))
+            content.addView(volumeControl(bar, name) { level ->
+                bar.progress = level
+                value.text = "$level %"
+                onVolume(level)
+            })
             gap(content, 10)
         }
         fun serviceVolume(action: String, percent: Int) {
@@ -745,11 +752,21 @@ class Studio : AppCompatActivity() {
         BroadcastService.castVolumePercent?.let { volume ->
             output(selectedCast()?.name ?: "Google Cast", volume) { serviceVolume(BroadcastService.SET_CAST_VOLUME, it) }
         }
+        (groupPanel.parent as? android.view.ViewGroup)?.removeView(groupPanel)
+        content.addView(groupPanel)
+        renderGroup(BroadcastService.castGroup)
         val bluetooth = getSystemService(AudioManager::class.java).bluetoothMediaOutputs()
         if (bluetooth.isNotEmpty())
-            output(bluetooth.joinToString(" · ") { it.productName.toString() }, outputLevels.get("bluetooth")) {
+            output(bluetooth.joinToString(" · ") { it.productName.toString() }, if (BroadcastService.localAudioMuted) 0 else outputLevels.get("bluetooth")) {
                 serviceVolume(BroadcastService.SET_BLUETOOTH_VOLUME, it)
             }
+        else {
+            val audio = getSystemService(AudioManager::class.java)
+            val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            output("T�l�phone", audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max) {
+                audio.setStreamVolume(AudioManager.STREAM_MUSIC, (it * max + 50) / 100, 0)
+            }
+        }
         for (pc in pcPlayers.filter { it.signedOffers }) {
             output(pc.name, outputLevels.get(pc.id)) { outputLevels.set(pc.id, it) }
         }
@@ -937,11 +954,8 @@ class Studio : AppCompatActivity() {
     }
 
     private fun renderGroup(group: CastGroupMixer.State?) {
-        groupButton.visibility = if (group == null) View.GONE else View.VISIBLE
-        if (group == null) expandedGroup = null
-        val expanded = group != null && expandedGroup == group.name
+        val expanded = group != null && groupPanel.parent != null
         groupPanel.visibility = if (expanded) View.VISIBLE else View.GONE
-        groupButton.showText(if (expanded) "Masquer les enceintes" else "Régler chaque enceinte")
         val members = if (expanded) group?.members.orEmpty() else emptyList()
         if (members.map { it.id } != memberRows.keys.toList()) {
             memberList.removeAllViews()
@@ -997,7 +1011,12 @@ class Studio : AppCompatActivity() {
             header.addView(label(member.name, 15, paper), LinearLayout.LayoutParams(0, -2, 1f))
             header.addView(value)
             memberList.addView(header, -1, -2)
-            memberList.addView(slider, -1, dp(48))
+            memberList.addView(volumeControl(slider, id) { level ->
+                slider.progress = level
+                value.text = "$level %"
+                pending = level
+                send.run()
+            })
         }
 
         fun render(member: CastGroupMixer.Member) {
@@ -1166,7 +1185,6 @@ class Studio : AppCompatActivity() {
         volumeSlider.isEnabled = live
         mixerButton.visibility = if (live) View.VISIBLE else View.GONE
         syncButton.visibility = if (live) View.VISIBLE else View.GONE
-        phoneAudioButton.visibility = if (live) View.VISIBLE else View.GONE
         if (!draggingVolume && pendingVolume == null) {
             volumeSlider.progress = volume
             volumeValue.showText("$volume %")

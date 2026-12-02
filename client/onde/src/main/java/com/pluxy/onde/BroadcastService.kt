@@ -210,7 +210,11 @@ class BroadcastService : Service() {
             else {
                 val value = intent.getIntExtra(VOLUME_PERCENT, 100).coerceIn(0, 100)
                 if (action == SET_CAST_VOLUME) { cast.setReceiverVolume(value); refreshCastVolume() }
-                else { levels.set("bluetooth", value); updateBluetoothVolume() }
+                else if (audioManager.bluetoothMediaOutputs().isNotEmpty()) {
+                    bluetoothEnabled = true
+                    levels.set("bluetooth", value)
+                    updateBluetoothVolume()
+                }
             }
             return START_NOT_STICKY
         }
