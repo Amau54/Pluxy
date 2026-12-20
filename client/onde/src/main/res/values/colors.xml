@@ -1,0 +1,15 @@
+<resources>
+    <color name="onde_ground">#0D1114</color>
+    <color name="onde_panel">#191F23</color>
+    <color name="onde_raised">#252C31</color>
+    <color name="onde_border">#30393E</color>
+    <color name="onde_paper">#F5F7F7</color>
+    <color name="onde_muted">#A3ADB2</color>
+    <color name="onde_accent">#78E4C4</color>
+    <color name="onde_stop">#FFB9AD</color>
+    <color name="onde_ink">#09261E</color>
+    <color name="onde_cast">#FFC08B</color>
+    <color name="onde_bluetooth">#D5C7F5</color>
+    <color name="onde_pc">#A9DCEB</color>
+    <color name="onde_phone">#E6CC9D</color>
+</resources>

@@ -17,6 +17,10 @@ import android.view.*
 import android.widget.*
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.widget.TextViewCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.mediarouter.app.MediaRouteButton
@@ -38,20 +42,23 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.*
 
 class Studio : AppCompatActivity() {
-    private val paper = 0xffe0edd8.toInt()
-    private val accent = 0xffb6f2cf.toInt()
-    private val ink = 0xff10251e.toInt()
-    private val ground = 0xff0f1c19.toInt()
-    private val panel = 0xff21322c.toInt()
-    private val border = 0xff385044.toInt()
-    private val muted = 0xffbccac1.toInt()
+    private val ui by lazy { OndeStyle(this) }
+    private var startLevel = 100
+    private lateinit var controls: LinearLayout
+    private lateinit var devices: LinearLayout
+    private lateinit var shareButton: View
+    private lateinit var playIcon: ImageView
+    private lateinit var playLabel: TextView
+    private var showingLive: Boolean? = null
+    private var elapsedDisplay = -1L
+    private val largeText get() = resources.configuration.fontScale >= 1.5f
     private lateinit var body: LinearLayout
     private lateinit var hero: TextView
     private lateinit var timer: TextView
     private lateinit var meter: SignalMeter
-    private lateinit var action: Button
+    private lateinit var action: LinearLayout
     private lateinit var feedback: TextView
-    private lateinit var volumeSlider: SeekBar
+    private lateinit var volumeSlider: LevelSlider
     private lateinit var volumeValue: TextView
     private lateinit var syncButton: Button
     private lateinit var groupPanel: LinearLayout
@@ -97,7 +104,11 @@ class Studio : AppCompatActivity() {
     private val sendVolume = Runnable {
         val percent = pendingVolume ?: return@Runnable
         pendingVolume = null
-        if (BroadcastService.active) startService(Intent(this, BroadcastService::class.java)
+        if (!BroadcastService.active) {
+            startLevel = percent
+            return@Runnable
+        }
+        startService(Intent(this, BroadcastService::class.java)
             .setAction(BroadcastService.SET_VOLUME)
             .putExtra(BroadcastService.VOLUME_PERCENT, percent))
     }
@@ -111,44 +122,79 @@ class Studio : AppCompatActivity() {
         if (outline != null) setStroke(dp(1), outline)
     }
     private fun pressable(color: Int, radius: Int, outline: Int? = null): Drawable =
-        RippleDrawable(ColorStateList.valueOf(0x29b6f2cf), shape(color, radius, outline), null)
-    private fun label(value: String, size: Int, color: Int, font: String = "sans-serif") =
-        TextView(this).apply { text = value; textSize = size.toFloat(); setTextColor(color)
-            typeface = Typeface.create(font, Typeface.NORMAL); includeFontPadding = false }
+        RippleDrawable(ColorStateList.valueOf(0x2678e4c4), shape(color, radius, outline),
+            if (color == Color.TRANSPARENT) shape(Color.WHITE, radius) else null)
+    private fun label(value: String, size: Int, color: Int, font: Typeface = ui.normal) =
+        TextView(this).apply {
+            text = value
+            textSize = size.toFloat()
+            setTextColor(color)
+            typeface = font
+            includeFontPadding = false
+        }
+
+    private fun heading(text: String) = label(text, 21, ui.paper, ui.bold).apply {
+        isAccessibilityHeading = true
+        letterSpacing = -.025f
+    }
+
+    private fun iconButton(icon: Int, description: String, color: Int = ui.paper, click: () -> Unit) =
+        ImageButton(this).apply {
+            setImageResource(icon)
+            imageTintList = ColorStateList.valueOf(color)
+            scaleType = ImageView.ScaleType.CENTER
+            contentDescription = description
+            background = pressable(Color.TRANSPARENT, 24)
+            setOnClickListener { click() }
+        }
+
     private fun gap(parent: LinearLayout, size: Int) { parent.addView(Space(this), 1, dp(size)) }
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val scroll = ScrollView(this).apply { setBackgroundColor(ground); isFillViewport = true }
-        scroll.setOnApplyWindowInsetsListener { view, insets ->
-            view.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
-                insets.systemWindowInsetRight, insets.systemWindowInsetBottom); insets
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val frame = FrameLayout(this).apply { setBackgroundColor(ui.ground) }
+        ViewCompat.setOnApplyWindowInsetsListener(frame) { view, insets ->
+            val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            insets
         }
-        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-        window.statusBarColor = android.graphics.Color.TRANSPARENT
-        window.navigationBarColor = android.graphics.Color.TRANSPARENT
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        frame.addView(scroll)
         val center = FrameLayout(this)
         scroll.addView(center)
-        body = column().apply { setPadding(dp(22), dp(22), dp(22), dp(24)) }
-        center.addView(body, FrameLayout.LayoutParams(
-            minOf(resources.displayMetrics.widthPixels, dp(630)), -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
-        setContentView(scroll)
+        val wide = resources.configuration.screenWidthDp >= 720
+        body = column().apply { setPadding(dp(20), dp(12), dp(20), dp(28)) }
+        val maxWidth = if (wide) 1080 else 560
+        val contentWidth = if (resources.configuration.screenWidthDp > maxWidth) dp(maxWidth) else -1
+        center.addView(body, FrameLayout.LayoutParams(contentWidth, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        setContentView(frame)
         addHeader()
-        gap(body, 26)
-        body.addView(label("Diffusion", 44, paper, "serif"))
-        gap(body, 16)
+        gap(body, 18)
+        val layout = LinearLayout(this).apply { orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL }
+        body.addView(layout, -1, -2)
+        controls = column()
+        devices = column()
+        if (wide) {
+            layout.addView(controls, LinearLayout.LayoutParams(0, -2, 1f))
+            layout.addView(devices, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(24) })
+        } else {
+            layout.addView(controls, -1, -2)
+            gap(layout, 16)
+            layout.addView(devices, -1, -2)
+        }
+        startLevel = savedInstanceState?.getInt("startLevel", 100) ?: 100
+        mixerExpanded = savedInstanceState?.getBoolean("mixerExpanded", true) ?: true
         addSignalCard()
+        gap(controls, 14)
+        addVolumeCard(controls)
         addFavorites()
+        addDestinations()
         val pendingId = savedInstanceState?.getString("pendingFavorite")
         pendingFavorite = favorites.all().firstOrNull { it.id == pendingId }
             ?: favorites.lastConnected()?.takeIf { it.id == pendingId }
         awaitingConsent = savedInstanceState?.getBoolean("awaitingConsent") == true
         captureDeadline = savedInstanceState?.getLong("captureDeadline") ?: 0L
-        gap(body, 12)
-        addVolumeCard(body)
-        gap(body, 24)
-        addDestinations()
         initializeCast()
         searchPcs()
         render()
@@ -157,45 +203,51 @@ class Studio : AppCompatActivity() {
     private fun addHeader() {
         val bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         body.addView(bar)
-        val logo = ImageView(this).apply { setImageResource(R.drawable.onde) }
-        bar.addView(logo, dp(32), dp(32))
-        bar.addView(label("   Pluxy Onde", 19, paper, "sans-serif-medium"), LinearLayout.LayoutParams(0, -2, 1f))
-        val help = Button(this).apply {
-            text = "?"
-            textSize = 19f
-            contentDescription = "Aide à la diffusion"
-            setTextColor(paper)
-            background = shape(panel, 24)
-            setOnClickListener { guide() }
-        }
-        bar.addView(help, dp(48), dp(48))
+        bar.addView(ImageView(this).apply { setImageResource(R.drawable.onde) }, dp(36), dp(36))
+        bar.addView(label("Pluxy Onde", 24, ui.paper, ui.bold).apply {
+            letterSpacing = -.035f
+            isAccessibilityHeading = true
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(11) })
+        bar.addView(iconButton(R.drawable.star_outline, "Nouveau favori de diffusion") {
+            editFavorite()
+        }, dp(48), dp(48))
+        bar.addView(iconButton(R.drawable.gear, "Options") { showOptions() }.apply {
+            background = pressable(ui.panel, 24)
+        }, dp(48), dp(48))
     }
 
     private fun addSignalCard() {
-        meter = SignalMeter(this, accent).apply {
-            background = shape(paper, 22)
+        meter = SignalMeter(this).apply {
+            background = shape(ui.panel, 26)
             clipToOutline = true
-            setWillNotDraw(false)
         }
-        body.addView(meter, -1, -2)
-        val copy = column().apply { setPadding(dp(20), dp(20), dp(20), dp(16)) }
-        meter.addView(copy)
-        copy.addView(label("SIGNAL AUDIO", 11, ink, "sans-serif-medium").apply { letterSpacing = .16f })
-        gap(copy, 38)
-        hero = label("En veille", 36, ink, "serif")
-        copy.addView(hero)
-        gap(copy, 8)
-        timer = label("", 13, ink, "monospace")
+        controls.addView(meter, -1, -2)
+        val copy = column().apply { setPadding(dp(16), dp(17), dp(16), dp(16)) }
+        meter.addView(copy, FrameLayout.LayoutParams(-1, -2))
+        hero = label("", 13, ui.paper, ui.medium).apply {
+            background = shape(0xa0112021.toInt(), 18, 0x33ffffff)
+            setPadding(dp(11), dp(6), dp(12), dp(6))
+            compoundDrawablePadding = dp(7)
+        }
+        copy.addView(hero, -2, -2)
+        gap(copy, 17)
+        timer = label("", 40, Color.WHITE, ui.bold).apply {
+            fontFeatureSettings = "tnum"
+            letterSpacing = -.018f
+            setShadowLayer(dp(8).toFloat(), 0f, 2f, 0x66000000)
+            setPadding(dp(3), 0, 0, 0)
+        }
         copy.addView(timer)
-        gap(copy, 23)
-        copy.addView(label("STÉRÉO    /    48 kHz", 11, ink, "monospace"))
-        gap(body, 12)
-        action = Button(this).apply {
-            isAllCaps = false
-            textSize = 17f
-            setTextColor(ink)
-            background = shape(accent, 18)
-            minimumHeight = dp(56)
+        gap(copy, 2)
+        copy.addView(label("Stéréo  ·  48 kHz", 14, 0xffdfebe9.toInt(), ui.medium).apply {
+            setPadding(dp(5), 0, 0, 0)
+        })
+        gap(copy, 24)
+        action = LinearLayout(this).apply {
+            gravity = Gravity.CENTER
+            isFocusable = true
+            minimumHeight = dp(54)
+            setPadding(dp(8), dp(10), dp(8), dp(10))
             setOnClickListener {
                 if (BroadcastService.active) stopService(Intent(this@Studio, BroadcastService::class.java))
                 else if (pendingFavorite == null && !awaitingConsent) {
@@ -204,17 +256,28 @@ class Studio : AppCompatActivity() {
                 }
             }
         }
-        body.addView(action, -1, -2)
-        feedback = label("", 14, muted).apply { setPadding(dp(3), dp(10), dp(3), 0) }
+        playIcon = ImageView(this).apply { setColorFilter(ui.ink) }
+        playLabel = label("", 17, ui.ink, ui.bold).apply { gravity = Gravity.CENTER }
+        action.addView(playIcon, dp(22), dp(22))
+        action.addView(playLabel, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+        copy.addView(action, -1, -2)
+        feedback = label("", 14, ui.muted).apply { setPadding(dp(4), dp(12), dp(4), 0) }
         feedback.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        body.addView(feedback)
+        controls.addView(feedback)
     }
 
     private fun addDestinations() {
-        body.addView(label("Destinations", 25, paper, "serif"))
-        gap(body, 12)
-        route = MediaRouteButton(this)
-        castLabel = destination("Google Cast", route) {
+        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        header.addView(heading("Destinations"), LinearLayout.LayoutParams(0, -2, 1f))
+        shareButton = iconButton(R.drawable.share_link, "Partager le lien du direct", ui.accent) { shareLink() }
+        header.addView(shareButton, dp(48), dp(48))
+        devices.addView(header, -1, -2)
+        gap(devices, 12)
+        val list = column().apply { background = shape(ui.panel, 22) }
+        devices.addView(list, -1, -2)
+        route = MediaRouteButton(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+        list.addView(route, 0, 0)
+        castLabel = destination(list, "Google Cast", "Cast", ui.cast) {
             when {
                 BroadcastService.casting.contains("touchez pour réessayer") ->
                     startService(Intent(this, BroadcastService::class.java).setAction(BroadcastService.RETRY_CAST))
@@ -226,9 +289,7 @@ class Studio : AppCompatActivity() {
                 else -> guideCast()
             }
         }
-        gap(body, 8)
-        val linkIcon = DeviceIcon(this, "Ordinateur", accent)
-        linkLabel = destination("Ordinateur · Wi-Fi", linkIcon) {
+        linkLabel = destination(list, "Ordinateur Wi-Fi", "Ordinateur", ui.pc) {
             val onlyPc = pcPlayers.singleOrNull()
             if (onlyPc != null) connectPc(onlyPc)
             else if (pcSearchRunning) searchPcs {
@@ -236,13 +297,7 @@ class Studio : AppCompatActivity() {
             }
             else showPcPicker()
         }
-        gap(body, 8)
-        val bluetoothIcon = ImageView(this).apply {
-            setImageResource(R.drawable.bluetooth)
-            imageTintList = ColorStateList.valueOf(accent)
-            scaleType = ImageView.ScaleType.CENTER
-        }
-        localOutputLabel = destination("Casque et Bluetooth", bluetoothIcon, bluetoothInfo = true, click = ::showLocalOutput)
+        localOutputLabel = destination(list, "Casque et Bluetooth", "Bluetooth", ui.bluetooth, ::showLocalOutput)
     }
 
     private fun searchPcs(after: (() -> Unit)? = null) {
@@ -265,25 +320,34 @@ class Studio : AppCompatActivity() {
         }
     }
 
-    private fun deviceRow(kind: String, title: String, detail: String, click: (() -> Unit)? = null): LinearLayout {
+    private fun deviceRow(kind: String, title: String, detail: String, click: (() -> Unit)? = null) =
+        deviceRow(kind, title, label(detail, 13, ui.muted), click)
+
+    private fun deviceRow(kind: String, title: String, detail: TextView, click: (() -> Unit)? = null): LinearLayout {
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(64)
-            background = pressable(panel, 15, border)
+            minimumHeight = dp(72)
+            background = pressable(ui.raised, 18)
             setPadding(dp(12), dp(7), dp(9), dp(7))
             if (click != null) {
                 isFocusable = true
                 setOnClickListener { click() }
             }
         }
-        row.addView(DeviceIcon(this, kind, accent).apply {
-            background = shape(ground, 11)
+        val tint = when (kind) {
+            "Cast" -> ui.cast
+            "Ordinateur" -> ui.pc
+            "Bluetooth" -> ui.bluetooth
+            else -> ui.accent
+        }
+        row.addView(DeviceIcon(this, kind, tint).apply {
+            background = shape(tint and 0xffffff or 0x19000000, 13)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, dp(38), dp(38))
         val copy = column().apply { setPadding(dp(12), 0, dp(4), 0) }
-        copy.addView(label(title, 16, paper, "sans-serif-medium"))
+        copy.addView(label(title, 16, ui.paper, ui.medium))
         gap(copy, 5)
-        copy.addView(label(detail, 13, muted))
+        copy.addView(detail)
         row.addView(copy, LinearLayout.LayoutParams(0, -2, 1f))
         return row
     }
@@ -291,8 +355,11 @@ class Studio : AppCompatActivity() {
     private fun compactButton(title: String, click: () -> Unit) = Button(this).apply {
         text = title
         isAllCaps = false
-        setTextColor(accent)
-        background = pressable(ground, 12, border)
+        setTextColor(ui.accent)
+        typeface = ui.medium
+        letterSpacing = 0f
+        textSize = 15f
+        background = pressable(ui.raised, 15)
         minimumHeight = dp(48)
         minimumWidth = dp(48)
         setPadding(dp(10), 0, dp(10), 0)
@@ -308,24 +375,23 @@ class Studio : AppCompatActivity() {
                 if (BroadcastService.url.isEmpty()) Toast.makeText(this, "Lancez le direct.", Toast.LENGTH_SHORT).show()
                 else shareLink()
             }.create()
-        list.addView(label("Recherche sur le réseau…", 15, muted))
+        list.addView(label("Recherche sur le réseau…", 15, ui.muted))
         dialog.show()
-        dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
         fun populate() {
             if (!dialog.isShowing) return
             list.removeAllViews()
             if (pcPlayers.isEmpty()) {
-                list.addView(label("Aucun PC détecté. Ouvrez Pluxy sur Windows.", 15, muted))
+                list.addView(label("Aucun PC détecté. Ouvrez Pluxy sur Windows.", 15, ui.muted))
             }
             for (pc in pcPlayers.sortedByDescending { pcPreferences.contains(it.id) }) {
                 val row = deviceRow("Ordinateur", pc.name, "Pluxy · Wi-Fi") {
                     dialog.dismiss()
                     connectPc(pc)
                 }
-                val star = compactButton("☆") {}
+                val star = iconButton(R.drawable.star_outline, "Épingler", ui.accent) {}
                 fun updateStar() {
                     val saved = pcPreferences.contains(pc.id)
-                    star.text = if (saved) "★" else "☆"
+                    star.setImageResource(if (saved) R.drawable.star_filled else R.drawable.star_outline)
                     star.contentDescription = if (saved) "Retirer ${pc.name} des favoris" else "Épingler ${pc.name}"
                 }
                 updateStar()
@@ -342,7 +408,7 @@ class Studio : AppCompatActivity() {
             val listeners = BroadcastService.wifiListeners
             if (listeners.isNotEmpty()) {
                 gap(list, 8)
-                list.addView(label("En écoute", 15, accent, "sans-serif-medium"))
+                list.addView(label("En écoute", 15, ui.accent, ui.medium))
                 gap(list, 8)
                 for (listener in listeners) {
                     list.addView(deviceRow(listener.kind, listener.kind, listener.address), -1, -2)
@@ -365,36 +431,32 @@ class Studio : AppCompatActivity() {
     }
 
     private fun addFavorites() {
-        gap(body, 17)
-        val heading = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        heading.addView(label("Favoris de diffusion", 22, paper, "serif").apply {
-            isAccessibilityHeading = true
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        heading.addView(compactButton("☆") { editFavorite() }.apply {
-            textSize = 23f
-            contentDescription = "Nouveau favori de diffusion"
-        }, dp(48), dp(48))
-        body.addView(heading)
-        gap(body, 8)
         favoriteRows = column()
-        body.addView(favoriteRows, -1, -2)
+        devices.addView(favoriteRows, -1, -2)
         renderFavorites()
     }
 
     private fun renderFavorites() {
         favoriteRows.removeAllViews()
-        for (favorite in favorites.all()) {
+        val saved = favorites.all()
+        if (saved.isEmpty()) return
+        favoriteRows.addView(heading("Favoris"))
+        gap(favoriteRows, 12)
+        for (favorite in saved) {
             val destinations = favorite.pcs.map { it.name } + listOfNotNull(favorite.cast?.name,
                 "Bluetooth".takeIf { favorite.bluetooth })
-            val row = deviceRow("Favori", favorite.name, if (favorite.id == runningFavorite?.id) favoriteDisplay else destinations.joinToString(" · ")) { playFavorite(favorite) }
-            row.background = pressable(0xff293c30.toInt(), 15, border)
-            row.addView(compactButton("⋯") { editFavorite(favorite) }.apply {
-                contentDescription = "Modifier ${favorite.name}"
-                textSize = 23f
+            val active = favorite.id == runningFavorite?.id
+            val row = deviceRow("Favori", favorite.name,
+                if (active) favoriteDisplay else destinations.joinToString(" · ")) { playFavorite(favorite) }
+            row.background = pressable(if (active) 0xff19342e.toInt() else ui.panel, 20,
+                if (active) ui.accent else null)
+            row.addView(iconButton(R.drawable.more_options, "Modifier ${favorite.name}", ui.muted) {
+                editFavorite(favorite)
             }, dp(48), dp(48))
             favoriteRows.addView(row, -1, -2)
-            gap(favoriteRows, 8)
+            gap(favoriteRows, 10)
         }
+        gap(favoriteRows, 12)
     }
 
     private fun castDestination(route: MediaRouter.RouteInfo): Destination? =
@@ -416,7 +478,7 @@ class Studio : AppCompatActivity() {
         fun populate() {
             list.removeAllViews()
             val choices = castRoutes().mapNotNull(::castDestination).distinctBy { it.id }
-            if (choices.isEmpty()) list.addView(label("Aucun récepteur Cast disponible.", 15, muted))
+            if (choices.isEmpty()) list.addView(label("Aucun récepteur Cast disponible.", 15, ui.muted))
             for (item in choices) {
                 list.addView(deviceRow("Cast", item.name, "Google Cast") { onPicked(item); dialog.dismiss() })
                 gap(list, 8)
@@ -429,7 +491,6 @@ class Studio : AppCompatActivity() {
         }
         dialog.setOnDismissListener { mediaRouter.removeCallback(callback) }
         dialog.show()
-        dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
         BroadcastService.castContext?.mergedSelector?.let {
             mediaRouter.addCallback(it, callback, MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN)
         }
@@ -437,19 +498,42 @@ class Studio : AppCompatActivity() {
     }
 
     private fun editFavorite(previous: Favorite? = null) {
-        val panel = column().apply { setPadding(dp(18), dp(8), dp(18), dp(8)) }
+        val form = column().apply { setPadding(dp(18), dp(8), dp(18), dp(8)) }
         val name = EditText(this).apply {
             hint = "Nom du favori"
+            typeface = ui.medium
+            textSize = 17f
+            background = shape(ui.ground, 14)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
             setSingleLine()
             filters = arrayOf(android.text.InputFilter.LengthFilter(48))
             setText(previous?.name.orEmpty())
         }
-        panel.addView(name, -1, -2)
-        gap(panel, 12)
+        form.addView(name, -1, -2)
+        gap(form, 12)
         val pcs = previous?.pcs.orEmpty().associateByTo(linkedMapOf()) { it.id }
         var cast = previous?.cast ?: selectedCast().takeIf { previous == null }
-        val pcButton = compactButton("Choisir des PC") {}
-        fun updatePcs() { pcButton.text = pcs.values.joinToString(" · ") { it.name }.ifEmpty { "Choisir des PC" } }
+        fun selector(kind: String, title: String, detail: TextView): LinearLayout {
+            val row = deviceRow(kind, title, detail)
+            row.isFocusable = true
+            if (kind == "Bluetooth") row.addView(bluetoothInfoButton(), dp(48), dp(48))
+            if (kind != "Bluetooth" || !largeText) row.addView(chevron(), dp(18), dp(18))
+            form.addView(row, -1, -2)
+            return row
+        }
+        fun TextView.selection(value: String?, tint: Int) {
+            text = value?.takeIf { it.isNotBlank() } ?: "Choisir"
+            setTextColor(if (value.isNullOrBlank()) ui.muted else tint)
+        }
+        val castDetail = label("", 13, ui.muted)
+        castDetail.selection(cast?.name, ui.cast)
+        selector("Cast", "Google Cast", castDetail).setOnClickListener {
+            chooseCast { cast = it; castDetail.selection(it?.name, ui.cast) }
+        }
+        gap(form, 8)
+        val pcDetail = label("", 13, ui.muted)
+        val pcButton = selector("Ordinateur", "Ordinateurs Wi-Fi", pcDetail)
+        fun updatePcs() { pcDetail.selection(pcs.values.joinToString(" · ") { it.name }, ui.pc) }
         pcButton.setOnClickListener {
             val choices = (pcPlayers.map { Destination(it.id, it.name) } + pcs.values +
                 pcPreferences.all.entries.map { Destination(it.key, it.value.toString()) }).distinctBy { it.id }
@@ -469,35 +553,27 @@ class Studio : AppCompatActivity() {
                 }.show()
         }
         updatePcs()
-        panel.addView(pcButton, -1, -2)
-        gap(panel, 8)
-        val castButton = compactButton(cast?.name ?: "Choisir un Cast") {}
-        castButton.setOnClickListener { chooseCast { cast = it; castButton.text = it?.name ?: "Choisir un Cast" } }
-        panel.addView(castButton, -1, -2)
-        gap(panel, 8)
+        gap(form, 8)
         var useBluetooth = previous?.bluetooth == true
         val routeName = getSystemService(AudioManager::class.java).bluetoothMediaOutputs()
             .firstOrNull()?.productName?.toString() ?: "Sortie Bluetooth active"
-        val btButton = compactButton(if (useBluetooth) routeName else "Choisir un Bluetooth") {}
-        btButton.setOnClickListener {
+        val btDetail = label("", 13, ui.muted)
+        fun updateBluetooth() { btDetail.selection(routeName.takeIf { useBluetooth }, ui.bluetooth) }
+        updateBluetooth()
+        selector("Bluetooth", "Bluetooth", btDetail).setOnClickListener {
             AlertDialog.Builder(this).setTitle("Sortie Bluetooth")
                 .setItems(arrayOf(routeName, "Sans Bluetooth")) { _, choice ->
                     useBluetooth = choice == 0
-                    btButton.text = if (useBluetooth) routeName else "Choisir un Bluetooth"
+                    updateBluetooth()
                 }.show()
         }
-        val btRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        btRow.addView(btButton, LinearLayout.LayoutParams(0, -2, 1f))
-        btRow.addView(bluetoothInfoButton(), dp(48), dp(48))
-        panel.addView(btRow, -1, -2)
         val dialog = AlertDialog.Builder(this).setTitle(if (previous == null) "Nouveau favori" else "Modifier le favori")
-            .setView(ScrollView(this).apply { addView(panel) })
+            .setView(ScrollView(this).apply { addView(form) })
             .setNegativeButton("Annuler", null)
             .setPositiveButton("Enregistrer", null).apply {
                 if (previous != null) setNeutralButton("Supprimer", null)
             }.create()
         dialog.show()
-        dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val title = name.text.toString().trim()
             if (title.isEmpty()) { name.error = "Donnez un nom au favori."; return@setOnClickListener }
@@ -511,13 +587,17 @@ class Studio : AppCompatActivity() {
             renderFavorites()
             dialog.dismiss()
         }
-        if (previous != null) dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-            AlertDialog.Builder(this).setTitle("Supprimer ${previous.name} ?").setNegativeButton("Annuler", null)
-                .setPositiveButton("Supprimer") { _, _ ->
-                    favorites.save(favorites.all().filterNot { it.id == previous.id })
-                    renderFavorites()
-                    dialog.dismiss()
-                }.show()
+        if (previous != null) {
+            val remove = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            remove.setTextColor(ui.stop)
+            remove.setOnClickListener {
+                AlertDialog.Builder(this).setTitle("Supprimer ${previous.name} ?").setNegativeButton("Annuler", null)
+                    .setPositiveButton("Supprimer") { _, _ ->
+                        favorites.save(favorites.all().filterNot { it.id == previous.id })
+                        renderFavorites()
+                        dialog.dismiss()
+                    }.show().getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(ui.stop)
+            }
         }
     }
 
@@ -623,26 +703,25 @@ class Studio : AppCompatActivity() {
         localOutputLabel.showText(when {
             bluetooth.any { it.type == AudioDeviceInfo.TYPE_BLE_BROADCAST } -> "Partage audio Bluetooth actif"
             bluetooth.isNotEmpty() -> bluetooth.map { it.productName.toString() }.distinct().joinToString(" · ")
-            else -> "Gérer la sortie audio du téléphone"
+            else -> "Choisir un appareil"
         })
     }
 
     private fun addVolumeCard(parent: LinearLayout) {
         val card = column().apply {
-            background = shape(panel, 20, border)
-            setPadding(dp(16), dp(14), dp(16), dp(6))
+            background = shape(ui.panel, 22)
+            setPadding(dp(16), dp(16), dp(16), dp(2))
         }
         val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        val volumeLabel = label("Volume général", 19, paper, "sans-serif-medium").apply { isAccessibilityHeading = true }
-        volumeValue = label("100 %", 14, accent, "monospace")
+        val volumeLabel = label("Volume général", 16, ui.paper, ui.medium).apply { isAccessibilityHeading = true }
+        volumeValue = label("100 %", 15, ui.accent, ui.bold)
         header.addView(volumeLabel, LinearLayout.LayoutParams(0, -2, 1f))
         header.addView(volumeValue)
         card.addView(header)
-        volumeSlider = SeekBar(this).apply {
+        volumeSlider = LevelSlider(this).apply {
             max = 100
             progress = 100
             keyProgressIncrement = 5
-            styleSlider()
             contentDescription = "Volume général"
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onStartTrackingTouch(bar: SeekBar) { draggingVolume = true }
@@ -654,6 +733,7 @@ class Studio : AppCompatActivity() {
                 override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
                     if (!fromUser) return
                     volumeValue.showText("$value %")
+                    if (!BroadcastService.active) startLevel = value
                     pendingVolume = value
                     handler.removeCallbacks(sendVolume)
                     handler.postDelayed(sendVolume, 90)
@@ -664,26 +744,37 @@ class Studio : AppCompatActivity() {
             pendingVolume = level
             sendVolume.run()
         })
-        groupPanel = column().apply { background = shape(ground, 14); setPadding(dp(16), dp(10), dp(8), dp(4)) }
-        groupStatus = label("", 13, muted).apply {
+        groupPanel = column().apply { background = shape(ui.ground, 14); setPadding(dp(16), dp(10), dp(8), dp(4)) }
+        groupStatus = label("", 13, ui.muted).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        groupPanel.addView(label("Enceintes du groupe", 13, muted, "sans-serif-medium"))
+        groupPanel.addView(label("Enceintes du groupe", 13, ui.cast, ui.medium))
         groupPanel.addView(groupStatus)
         memberList = column()
         groupPanel.addView(memberList, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
         syncButton = Button(this).apply {
             text = "Calibrer au micro"
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.mic, 0, R.drawable.go_right, 0)
+            TextViewCompat.setCompoundDrawableTintList(this, ColorStateList.valueOf(ui.accent))
+            compoundDrawablePadding = dp(8)
+            setPadding(dp(13), dp(8), dp(12), dp(8))
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
             isAllCaps = false
-            setTextColor(accent)
+            setTextColor(ui.accent)
             minimumHeight = dp(48)
-            background = pressable(panel, 12, border)
+            background = pressable(0xff203831.toInt(), 16)
+            typeface = ui.medium
+            textSize = 15f
+            letterSpacing = 0f
             setOnClickListener { showCalibration() }
         }
         mixer = column()
         mixerButton = compactButton("Volumes par sortie") { mixerExpanded = !mixerExpanded; render() }
-        card.addView(mixerButton, -1, dp(48))
+        mixerButton.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        mixerButton.setPadding(dp(14), dp(10), dp(12), dp(10))
+        mixerButton.setTextColor(ui.paper)
+        card.addView(mixerButton, -1, -2)
         card.addView(mixer, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
         card.addView(syncButton, LinearLayout.LayoutParams(-1, -2).apply {
             topMargin = dp(6)
@@ -694,30 +785,30 @@ class Studio : AppCompatActivity() {
         parent.addView(card, -1, -2)
     }
 
-    private fun volumeControl(bar: SeekBar, key: String, change: (Int) -> Unit): LinearLayout {
+    private fun volumeControl(bar: LevelSlider, key: String, change: (Int) -> Unit): LinearLayout {
         val prefs = getSharedPreferences("mute_restore", MODE_PRIVATE)
         val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        row.addView(bar, LinearLayout.LayoutParams(0, dp(48), 1f))
         val mute = ImageButton(this).apply {
-            background = null
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setPadding(dp(15), dp(15), dp(15), dp(15))
-            setColorFilter(bar.progressTintList?.defaultColor ?: accent)
+            background = pressable(Color.TRANSPARENT, 24)
+            scaleType = ImageView.ScaleType.CENTER
+            setColorFilter(bar.tint)
             setOnClickListener {
                 val current = bar.progress
                 if (current > 0) prefs.edit().putInt(key, current).apply()
                 change(if (current > 0) 0 else prefs.getInt(key, 35))
             }
         }
-        row.addView(mute, dp(48), dp(48))
+        row.addView(mute, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = -dp(12) })
+        row.addView(bar, LinearLayout.LayoutParams(0, dp(48), 1f))
         val observer = android.view.ViewTreeObserver.OnPreDrawListener {
             val silent = bar.progress == 0
             if (mute.tag != silent) {
                 mute.tag = silent
-                mute.setImageResource(if (silent) R.drawable.muted else android.R.drawable.ic_lock_silent_mode_off)
+                mute.setImageResource(if (silent) R.drawable.muted else R.drawable.speaker)
                 mute.contentDescription = (if (silent) "Rétablir" else "Couper") + " · " + bar.contentDescription
             }
             mute.isEnabled = bar.isEnabled
+            mute.alpha = bar.alpha
             true
         }
         row.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
@@ -727,33 +818,34 @@ class Studio : AppCompatActivity() {
         return row
     }
 
-    private val castTint = FloatingControls.CAST_TINT
-    private val bluetoothTint = FloatingControls.BLUETOOTH_TINT
-    private val pcTint = FloatingControls.PC_TINT
-    private val phoneTint = 0xffe6cc9d.toInt()
-
     private fun showMixer() {
         val content = mixer
         content.removeAllViews()
         volumeRefresh.clear()
         fun output(name: String, tint: Int, read: () -> Int, onVolume: (Int) -> Unit) {
             val tile = column().apply {
-                background = shape(ground, 14)
+                background = shape(ui.ground, 14)
                 setPadding(dp(13), dp(10), dp(7), dp(3))
             }
             content.addView(tile, -1, -2)
             val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-            row.addView(label(name, 16, tint, "sans-serif-medium"), LinearLayout.LayoutParams(0, -2, 1f))
+            val kind = when (tint) {
+                ui.cast -> "Cast"
+                ui.bluetooth -> "Bluetooth"
+                ui.pc -> "Ordinateur"
+                else -> "Téléphone"
+            }
+            row.addView(DeviceIcon(this, kind, tint), LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(9) })
+            row.addView(label(name, 16, tint, ui.medium), LinearLayout.LayoutParams(0, -2, 1f))
             val initial = read()
             val value = label("$initial %", 14, tint)
             row.addView(value)
             tile.addView(row)
-            val bar = SeekBar(this).apply {
+            val bar = LevelSlider(this, tint).apply {
                 max = 100
                 progress = initial
                 keyProgressIncrement = 5
                 contentDescription = name
-                styleSlider(tint)
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onStartTrackingTouch(bar: SeekBar) = Unit
                     override fun onStopTrackingTouch(bar: SeekBar) = Unit
@@ -778,27 +870,27 @@ class Studio : AppCompatActivity() {
                 .setAction(action).putExtra(BroadcastService.VOLUME_PERCENT, percent))
         }
         BroadcastService.castVolumePercent?.let { volume ->
-            output(selectedCast()?.name ?: "Google Cast", castTint, { BroadcastService.castVolumePercent ?: volume }) { serviceVolume(BroadcastService.SET_CAST_VOLUME, it) }
+            output(selectedCast()?.name ?: "Google Cast", ui.cast, { BroadcastService.castVolumePercent ?: volume }) { serviceVolume(BroadcastService.SET_CAST_VOLUME, it) }
         }
         (groupPanel.parent as? android.view.ViewGroup)?.removeView(groupPanel)
         content.addView(groupPanel, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
         renderGroup(BroadcastService.castGroup)
         val bluetooth = getSystemService(AudioManager::class.java).bluetoothMediaOutputs()
         if (bluetooth.isNotEmpty())
-            output(bluetooth.joinToString(" · ") { it.productName.toString() }, bluetoothTint, { if (BroadcastService.localAudioMuted) 0 else outputLevels.get("bluetooth") }) {
+            output(bluetooth.joinToString(" · ") { it.productName.toString() }, ui.bluetooth, { if (BroadcastService.localAudioMuted) 0 else outputLevels.get("bluetooth") }) {
                 serviceVolume(BroadcastService.SET_BLUETOOTH_VOLUME, it)
             }
         else {
             val audio = getSystemService(AudioManager::class.java)
             val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-            output("Téléphone", phoneTint, { audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max }) {
+            output("Téléphone", ui.phone, { audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max }) {
                 audio.setStreamVolume(AudioManager.STREAM_MUSIC, (it * max + 50) / 100, 0)
             }
         }
         for (pc in pcPlayers.filter { it.signedOffers }) {
-            output(pc.name, pcTint, { outputLevels.get(pc.id) }) { outputLevels.set(pc.id, it) }
+            output(pc.name, ui.pc, { outputLevels.get(pc.id) }) { outputLevels.set(pc.id, it) }
         }
-        if (content.childCount == 0) content.addView(label("Aucune sortie disponible.", 15, muted))
+        if (content.childCount == 0) content.addView(label("Aucune sortie disponible.", 15, ui.muted))
 
     }
 
@@ -820,9 +912,12 @@ class Studio : AppCompatActivity() {
                     AcousticCalibration.Kind.PC, id, outputLevels.delay(id) ?: 0))
             }
         }
+        if (targets.isEmpty()) {
+            message("Calibration au micro", "Connectez une sortie et lancez la lecture du direct.")
+            return
+        }
         val body = column().apply { setPadding(dp(18), dp(8), dp(18), dp(8)) }
-        val status = label(if (targets.isEmpty()) "Connectez une sortie et lancez la lecture du direct."
-            else "Mettez la musique en pause et placez le téléphone à votre point d’écoute.", 15, muted).apply {
+        val status = label("Mettez la musique en pause et placez le téléphone à votre point d’écoute.", 15, ui.muted).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         body.addView(status)
@@ -832,7 +927,7 @@ class Studio : AppCompatActivity() {
         val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = targets.size * 2
             visibility = View.GONE
-            progressTintList = ColorStateList.valueOf(accent)
+            progressTintList = ColorStateList.valueOf(ui.accent)
             contentDescription = "Progression de la calibration"
         }
         body.addView(progress, -1, dp(8))
@@ -846,7 +941,6 @@ class Studio : AppCompatActivity() {
             .setPositiveButton("Calibrer tout", null).create()
         dialog.setOnDismissListener { calibrationJob?.cancel() }
         dialog.show()
-        dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
         val auto = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
         val manual = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
         var busy = false
@@ -1007,14 +1101,29 @@ class Studio : AppCompatActivity() {
         val content = column().apply { setPadding(dp(24), dp(12), dp(24), dp(12)) }
         val fields = linkedMapOf<AcousticCalibration.Target, EditText>()
         for (target in targets) {
-            content.addView(label(target.name, 16, paper, "sans-serif-medium"))
+            val (kind, tint) = when (target.kind) {
+                AcousticCalibration.Kind.CAST -> "Cast" to ui.cast
+                AcousticCalibration.Kind.PC -> "Ordinateur" to ui.pc
+                AcousticCalibration.Kind.BLUETOOTH -> "Bluetooth" to ui.bluetooth
+            }
+            val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+            header.addView(DeviceIcon(this, kind, tint), LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(9) })
+            header.addView(label(target.name, 16, ui.paper, ui.medium))
+            content.addView(header)
+            gap(content, 8)
             if (target.kind == AcousticCalibration.Kind.BLUETOOTH) {
-                content.addView(label("Délai piloté par Android", 14, muted))
+                content.addView(label("Délai piloté par Android", 14, ui.muted))
             } else {
                 val field = EditText(this).apply {
                     inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
                     setSingleLine()
-                    hint = "0 ms"
+                    hint = "0"
+                    typeface = ui.medium
+                    textSize = 17f
+                    background = null
+                    setSelectAllOnFocus(true)
+                    setTextColor(tint)
+                    minimumHeight = dp(48)
                     contentDescription = "Décalage en millisecondes pour ${target.name}"
                     val current = if (target.kind == AcousticCalibration.Kind.CAST)
                         BroadcastService.castDelaySegments * castStep
@@ -1022,7 +1131,14 @@ class Studio : AppCompatActivity() {
                     setText(current.toString())
                 }
                 fields[target] = field
-                content.addView(field, -1, -2)
+                val input = LinearLayout(this).apply {
+                    background = shape(ui.ground, 14)
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), 0, dp(14), 0)
+                }
+                input.addView(field, LinearLayout.LayoutParams(0, -2, 1f))
+                input.addView(label("ms", 15, ui.muted))
+                content.addView(input, -1, -2)
             }
             gap(content, 12)
         }
@@ -1030,16 +1146,15 @@ class Studio : AppCompatActivity() {
         val pcs = fields.keys.filter { it.kind == AcousticCalibration.Kind.PC }
         val hint = when {
             fields.isEmpty() -> "Lancez la lecture sur le Cast ou sur un PC."
-            cast != null -> "Saisissez des valeurs en ms. Une avance peut retarder les autres sorties réglables. Le Cast applique des paliers de $castStep ms."
-            else -> "Saisissez des valeurs en ms. Le lecteur PC peut avancer jusqu’à 75 ms."
+            cast != null -> "Une valeur négative peut retarder les autres sorties. Le Cast se règle par pas de $castStep ms."
+            else -> "Le lecteur PC peut avancer jusqu’à 75 ms."
         }
-        val rangeMessage = label(hint, 14, muted)
+        val rangeMessage = label(hint, 14, ui.muted)
         content.addView(rangeMessage)
         val dialog = AlertDialog.Builder(this).setTitle("Synchronisation manuelle")
             .setView(ScrollView(this).apply { addView(content) })
             .setNegativeButton("Fermer", null)
             .setPositiveButton("Appliquer", null).show()
-        dialog.window?.setBackgroundDrawable(shape(ground, 24, border))
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).apply {
             isEnabled = fields.isNotEmpty()
             setOnClickListener {
@@ -1085,14 +1200,6 @@ class Studio : AppCompatActivity() {
         }
     }
 
-    private fun SeekBar.styleSlider(tint: Int = accent) {
-        val colors = ColorStateList(arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
-            intArrayOf(0xff627a6c.toInt(), tint))
-        progressTintList = colors
-        thumbTintList = colors
-        progressBackgroundTintList = ColorStateList.valueOf(border)
-    }
-
     private fun renderGroup(group: CastGroupMixer.State?) {
         val expanded = group != null && groupPanel.parent != null
         groupPanel.visibility = if (expanded) View.VISIBLE else View.GONE
@@ -1113,7 +1220,7 @@ class Studio : AppCompatActivity() {
         private var dragging = false
         private var pending: Int? = null
         private var requestedUntil = 0L
-        private val value = label("", 14, castTint, "monospace")
+        private val value = label("", 14, ui.cast).apply { fontFeatureSettings = "tnum" }
         private val send = Runnable {
             val percent = pending ?: return@Runnable
             pending = null
@@ -1124,10 +1231,9 @@ class Studio : AppCompatActivity() {
                 .putExtra(BroadcastService.MEMBER_ID, id)
                 .putExtra(BroadcastService.VOLUME_PERCENT, percent))
         }
-        private val slider = SeekBar(this@Studio).apply {
+        private val slider = LevelSlider(this@Studio, ui.cast).apply {
             max = 100
             keyProgressIncrement = 5
-            styleSlider(castTint)
             contentDescription = "Volume de ${member.name}"
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onStartTrackingTouch(bar: SeekBar) { dragging = true }
@@ -1148,7 +1254,7 @@ class Studio : AppCompatActivity() {
 
         init {
             val header = LinearLayout(this@Studio).apply { gravity = Gravity.CENTER_VERTICAL }
-            header.addView(label(member.name, 15, paper), LinearLayout.LayoutParams(0, -2, 1f))
+            header.addView(label(member.name, 15, ui.paper), LinearLayout.LayoutParams(0, -2, 1f))
             header.addView(value)
             if (memberList.childCount > 0) gap(memberList, 10)
             memberList.addView(header, -1, -2)
@@ -1162,6 +1268,7 @@ class Studio : AppCompatActivity() {
 
         fun render(member: CastGroupMixer.Member) {
             slider.isEnabled = member.available
+            slider.alpha = if (member.available) 1f else .45f
             if (dragging || pending != null) return
             if (member.percent == slider.progress) requestedUntil = 0
             if (SystemClock.elapsedRealtime() < requestedUntil) return
@@ -1170,36 +1277,45 @@ class Studio : AppCompatActivity() {
         }
     }
 
-    private fun bluetoothInfoButton() = compactButton("ⓘ") {
+    private fun bluetoothInfoButton() = iconButton(R.drawable.info_circle,
+        "Informations sur la synchronisation Bluetooth", ui.muted) {
         message("Synchronisation Bluetooth",
-            "Vous pouvez écouter sur le Bluetooth, le Cast et le PC ensemble. Une synchronisation précise est peu probable : Android envoie directement le son des autres applis en Bluetooth. Pluxy peut ajuster le Cast et le PC.")
-    }.apply {
-        contentDescription = "Informations sur la synchronisation Bluetooth"
-        setPadding(0, 0, 0, 0)
-        background = pressable(panel, 24, panel)
-        setTextColor(muted)
+            "Android envoie directement le son à votre enceinte Bluetooth. La calibration ajuste le Cast et les PC. Un décalage avec le Bluetooth peut rester audible.")
     }
 
-    private fun destination(title: String, icon: View, bluetoothInfo: Boolean = false, click: () -> Unit): TextView {
-        val row = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL; background = shape(panel, 16)
-            setPadding(dp(12), dp(14), dp(15), dp(14)); isFocusable = true
-            setOnClickListener { click() }
+    private fun destination(list: LinearLayout, title: String, kind: String, tint: Int, click: () -> Unit): TextView {
+        if (kind != "Cast") {
+            list.addView(View(this).apply { setBackgroundColor(ui.border) },
+                LinearLayout.LayoutParams(-1, dp(1)).apply { marginStart = dp(74); marginEnd = dp(16) })
         }
-        body.addView(row,-1,-2)
-        val holder = FrameLayout(this)
-        holder.background = shape(0xff2e473b.toInt(), 13)
-        row.addView(holder,dp(44),dp(44))
-        holder.addView(icon, FrameLayout.LayoutParams(-1,-1))
-        val labels = column().apply { setPadding(dp(14),0,dp(6),0) }
-        row.addView(labels, LinearLayout.LayoutParams(0,-2,1f))
-        labels.addView(label(title,17,paper,"sans-serif-medium"))
-        gap(labels,4)
-        val sub = label("",13,muted)
+        val row = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(76)
+            background = pressable(Color.TRANSPARENT, 20)
+            setPadding(dp(if (largeText) 8 else 15), dp(10), dp(if (largeText) 8 else 14), dp(10))
+            isFocusable = true
+            setOnClickListener { click() }
+            if (kind == "Ordinateur") setOnLongClickListener { showPcPicker(); true }
+        }
+        list.addView(row, -1, -2)
+        row.addView(DeviceIcon(this, kind, tint).apply {
+            background = shape(tint and 0xffffff or 0x1b000000, 15)
+        }, dp(44), dp(44))
+        val labels = column().apply { setPadding(dp(if (largeText) 9 else 15), 0, dp(6), 0) }
+        row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+        labels.addView(label(title, 16, ui.paper, ui.medium))
+        gap(labels, 4)
+        val sub = label("", 13, ui.muted)
         labels.addView(sub)
-        if (bluetoothInfo) row.addView(bluetoothInfoButton(), dp(48), dp(48))
-        row.addView(label("›",26,muted))
+        if (kind == "Bluetooth") row.addView(bluetoothInfoButton(), dp(48), dp(48))
+        if (kind != "Bluetooth" || !largeText) row.addView(chevron(), dp(18), dp(18))
         return sub
+    }
+
+    private fun chevron() = ImageView(this).apply {
+        setImageResource(R.drawable.go_right)
+        setColorFilter(ui.muted)
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
     private fun initializeCast() {
@@ -1216,29 +1332,50 @@ class Studio : AppCompatActivity() {
         }
     }
     private fun guideCast() = message("Google Cast", "Services Google Play indisponibles.")
-    private fun guide() {
-        AlertDialog.Builder(this).setTitle("Diffuser le son du téléphone")
-            .setMessage("1. Connectez vos appareils au même réseau Wi-Fi ou Ethernet.\n\n2. Lancez le direct et autorisez la capture. Si Android le propose, choisissez l’écran entier pour passer d’une application à l’autre.\n\n3. Sélectionnez un récepteur Google Cast ou partagez le lien, puis lancez votre musique.\n\nRéglez le volume du direct dans la notification. Les appels et les applications qui bloquent la capture restent silencieux.")
-            .setNegativeButton("Options") { _, _ -> showOptions() }
-            .setNeutralButton("Mises à jour") { _, _ -> openUpdates() }
-            .setPositiveButton("Compris", null).show()
-    }
-
     private fun showOptions() {
-        AlertDialog.Builder(this).setTitle("Options")
-            .setMultiChoiceItems(arrayOf("Menu flottant pendant le direct"),
-                booleanArrayOf(FloatingControls.enabled(this))) { _, _, enabled ->
-                FloatingControls.setEnabled(this, enabled)
-                if (enabled && !Settings.canDrawOverlays(this)) {
+        val content = column().apply { setPadding(dp(18), dp(12), dp(18), dp(8)) }
+        val dialog = AlertDialog.Builder(this).setTitle("Options")
+            .setView(ScrollView(this).apply { addView(content) })
+            .setPositiveButton("Fermer", null).create()
+        val overlay = androidx.appcompat.widget.SwitchCompat(this).apply {
+            text = "Menu flottant pendant le direct"
+            typeface = ui.medium
+            textSize = 16f
+            switchPadding = dp(12)
+            minimumHeight = dp(60)
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            isChecked = FloatingControls.enabled(this@Studio)
+            setOnCheckedChangeListener { _, enabled ->
+                FloatingControls.setEnabled(this@Studio, enabled)
+                if (enabled && !Settings.canDrawOverlays(this@Studio)) {
                     try {
                         startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                             android.net.Uri.parse("package:$packageName")))
-                    } catch (_: android.content.ActivityNotFoundException) {
-                        Toast.makeText(this, "Autorisez la superposition dans les paramètres Android.", Toast.LENGTH_SHORT).show()
+                    } catch (_: ActivityNotFoundException) {
+                        Toast.makeText(this@Studio, "Autorisez la superposition dans les paramètres Android.", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
-            .setPositiveButton("Fermer", null).show()
+        }
+        content.addView(overlay, -1, -2)
+        fun option(title: String, icon: Int, click: () -> Unit) {
+            gap(content, 8)
+            val button = compactButton(title) { dialog.dismiss(); click() }.apply {
+                setTextColor(ui.paper)
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                setPadding(dp(16), dp(12), dp(12), dp(12))
+                setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, R.drawable.go_right, 0)
+                compoundDrawablePadding = dp(12)
+                TextViewCompat.setCompoundDrawableTintList(this, ColorStateList.valueOf(ui.accent))
+            }
+            content.addView(button, -1, -2)
+        }
+        option("Mises à jour", R.drawable.download_update) { openUpdates() }
+        option("Aide à la diffusion", R.drawable.help_circle) {
+            message("Diffuser le son du téléphone",
+                "Connectez vos appareils au même réseau. Lancez le direct et autorisez le partage de l’écran entier pour diffuser le son des autres applis.\n\nChoisissez vos sorties ou utilisez l’étoile pour les réunir dans un favori. Certaines applis bloquent la capture audio.")
+        }
+        dialog.show()
     }
 
     private fun openUpdates(code: Long = 0) {
@@ -1332,7 +1469,7 @@ class Studio : AppCompatActivity() {
         if (resultCode == RESULT_OK && data != null) {
             captureDeadline = SystemClock.elapsedRealtime() + 20000
             val start = pendingFavorite?.let(::profileIntent) ?: Intent(this, BroadcastService::class.java)
-            startForegroundService(start.putExtra("consent", data))
+            startForegroundService(start.putExtra("consent", data).putExtra(BroadcastService.VOLUME_PERCENT, startLevel))
         } else {
             pendingFavorite = null
             localMessage = "Capture annulée. Vous pouvez relancer le direct."
@@ -1363,11 +1500,16 @@ class Studio : AppCompatActivity() {
             }
             if (state != favoriteDisplay) { favoriteDisplay = state; renderFavorites() }
         }
-        val volume = BroadcastService.gainPercent
+        val volume = if (live) BroadcastService.gainPercent else startLevel
         val group = BroadcastService.castGroup
-        volumeSlider.isEnabled = live
+        shareButton.visibility = if (live && BroadcastService.url.isNotEmpty()) View.VISIBLE else View.GONE
         mixer.visibility = if (live && mixerExpanded) View.VISIBLE else View.GONE
-        mixerButton.showText(if (mixerExpanded) "Volumes par sortie   ▴" else "Volumes par sortie   ▾")
+        if (mixerButton.tag != mixerExpanded) {
+            mixerButton.tag = mixerExpanded
+            val arrow = if (mixerExpanded) R.drawable.next_up else R.drawable.next_down
+            mixerButton.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, arrow, 0)
+            TextViewCompat.setCompoundDrawableTintList(mixerButton, ColorStateList.valueOf(ui.muted))
+        }
         if (live && mixerExpanded) {
             val key = listOf(selectedCast()?.id, BroadcastService.castVolumePercent != null, localOutputLabel.text,
                 pcPlayers.filter { it.signedOffers }.map { it.id to it.name }).toString()
@@ -1377,23 +1519,34 @@ class Studio : AppCompatActivity() {
         mixerButton.visibility = if (live) View.VISIBLE else View.GONE
         syncButton.visibility = if (live) View.VISIBLE else View.GONE
         if (!draggingVolume && pendingVolume == null) {
+            if (live) startLevel = volume
             volumeSlider.progress = volume
             volumeValue.showText("$volume %")
         }
         renderGroup(group)
         val seconds = if (live) (SystemClock.elapsedRealtime()-BroadcastService.since)/1000 else 0
-        hero.showText(if (live) "En direct" else "En veille")
-        timer.showText(String.format(Locale.ROOT,"%02d:%02d:%02d",seconds/3600,(seconds/60)%60,seconds%60))
-        action.showText(if (live) "Arrêter le direct" else "Lancer le direct")
+        if (live != showingLive) {
+            showingLive = live
+            hero.showText(if (live) "En direct" else "En veille")
+            val dot = shape(if (live) ui.accent else 0xffc1caca.toInt(), 5).apply { setSize(dp(8), dp(8)) }
+            hero.setCompoundDrawablesRelativeWithIntrinsicBounds(dot, null, null, null)
+            playIcon.setImageResource(if (live) R.drawable.stop_live else R.drawable.play_live)
+            playLabel.showText(if (live) "Arrêter le direct" else "Lancer le direct")
+            action.background = pressable(if (live) ui.stop else ui.accent, 28)
+        }
+        if (seconds != elapsedDisplay) {
+            elapsedDisplay = seconds
+            timer.text = String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, (seconds / 60) % 60, seconds % 60)
+        }
         castLabel.showText(BroadcastService.casting.ifEmpty {
             BroadcastService.castContext?.sessionManager?.currentCastSession?.castDevice?.friendlyName
-                ?: if (castAvailable) "Choisir une enceinte ou un téléviseur" else if (castChecked) "Services Google Play indisponibles" else "Recherche des récepteurs…"
+                ?: if (castAvailable) "Enceinte ou téléviseur" else if (castChecked) "Services Google Play indisponibles" else "Recherche des récepteurs…"
         })
         val now = SystemClock.elapsedRealtime()
         if (now >= nextPcSearch) searchPcs()
         val online = pcPlayers.size
         linkLabel.showText(when (online) {
-            0 -> if (pcSearchRunning) "Recherche sur le réseau…" else "Rechercher un lecteur Pluxy"
+            0 -> if (pcSearchRunning) "Recherche sur le réseau…" else "Rechercher un ordinateur"
             1 -> pcPlayers.first().name
             else -> "$online PC disponibles"
         })
@@ -1403,7 +1556,7 @@ class Studio : AppCompatActivity() {
             live && BroadcastService.url.isEmpty() -> "Préparation du flux audio…"
             live && BroadcastService.signalAt > 0 &&
                 SystemClock.elapsedRealtime() - BroadcastService.signalAt < 2500 -> "Signal audio capté."
-            live -> "Aucun son capté. Lancez un média. Certaines applications bloquent la capture."
+            live -> "En attente de son · lancez un média."
             else -> localMessage.ifEmpty { BroadcastService.error }
         }
         if (feedback.text.toString() != status) feedback.text = status
@@ -1413,12 +1566,14 @@ class Studio : AppCompatActivity() {
     }
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        outState.putInt("startLevel", startLevel)
+        outState.putBoolean("mixerExpanded", mixerExpanded)
         outState.putString("pendingFavorite", pendingFavorite?.id)
         outState.putBoolean("awaitingConsent", awaitingConsent)
         outState.putLong("captureDeadline", captureDeadline)
     }
 
-    override fun onStart() { super.onStart(); nextOutputCheck = 0L; nextPcSearch = 0L; handler.post(update) }
+    override fun onStart() { super.onStart(); nextOutputCheck = 0L; handler.post(update) }
     override fun onResume() { super.onResume(); checkUpdatesAutomatically() }
     override fun onStop() { calibrationJob?.cancel(); handler.removeCallbacks(update); super.onStop() }
     override fun onDestroy() { pcWorker.shutdown(); castWorker.shutdown(); super.onDestroy() }

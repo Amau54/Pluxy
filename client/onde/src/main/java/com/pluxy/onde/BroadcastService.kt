@@ -76,6 +76,7 @@ class BroadcastService : Service() {
     private var lastAudibleGain = 100
     private val levels by lazy { OutputLevels(this) }
     private var bluetoothEnabled = false
+    private val ui by lazy { OndeStyle(this) }
     private val floatingControls by lazy {
         FloatingControls(this, onVolume = { handleMediaAction(SET_VOLUME, it) }, onStop = { stopSelf() })
     }
@@ -83,19 +84,19 @@ class BroadcastService : Service() {
     private fun floatingOutputs(source: LiveStream) = buildList {
         castVolumePercent?.let { percent ->
             val device = castContext?.sessionManager?.currentCastSession?.castDevice
-            add(FloatingControls.Output("cast", device?.friendlyName ?: "Google Cast", FloatingControls.CAST_TINT, percent) {
+            add(FloatingControls.Output("cast", device?.friendlyName ?: "Google Cast", ui.cast, percent) {
                 cast.setReceiverVolume(it)
                 refreshCastVolume()
             })
         }
         castGroup?.members?.forEach { member ->
-            add(FloatingControls.Output("cast:${member.id}", member.name, FloatingControls.CAST_TINT,
+            add(FloatingControls.Output("cast:${member.id}", member.name, ui.cast,
                 member.percent, member.available) { groupMixer.setMemberVolume(member.id, it) })
         }
         val bluetooth = audioManager.bluetoothMediaOutputs()
         if (bluetooth.isNotEmpty()) {
             val name = bluetooth.joinToString(" · ") { it.productName.toString() }
-            add(FloatingControls.Output("bluetooth", name, FloatingControls.BLUETOOTH_TINT,
+            add(FloatingControls.Output("bluetooth", name, ui.bluetooth,
                 if (localAudioMuted) 0 else levels.get("bluetooth"), bluetoothEnabled) {
                 levels.set("bluetooth", it)
                 updateBluetoothVolume()
@@ -104,7 +105,7 @@ class BroadcastService : Service() {
         val pcs = source.activePcIds().sortedBy { source.pcNames[it] ?: it }
         pcs.forEachIndexed { index, id ->
             add(FloatingControls.Output("pc:$id", source.pcNames[id] ?: "PC Wi-Fi ${index + 1}",
-                FloatingControls.PC_TINT, levels.get(id)) { levels.set(id, it) })
+                ui.pc, levels.get(id)) { levels.set(id, it) })
         }
     }
 
@@ -308,6 +309,7 @@ class BroadcastService : Service() {
         }
         if (active) return START_NOT_STICKY
         try {
+            gainPercent = intent.getIntExtra(VOLUME_PERCENT, 100).coerceIn(0, 100)
             val controls = BroadcastNotification(this, main) { handleMediaAction(it) }
             notification = controls
             startForeground(BroadcastNotification.ID, controls.initial(gainPercent),

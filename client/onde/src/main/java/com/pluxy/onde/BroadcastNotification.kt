@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -17,6 +18,8 @@ internal class BroadcastNotification(
     onAction: (String) -> Unit,
 ) : AutoCloseable {
     private val manager = service.getSystemService(NotificationManager::class.java)
+    private val cover = BitmapFactory.decodeResource(service.resources, R.drawable.lake,
+        BitmapFactory.Options().apply { inSampleSize = 4 })
     private val lower = pending(2, BroadcastService.LOWER_VOLUME)
     private val raise = pending(3, BroadcastService.RAISE_VOLUME)
     private val stop = pending(1, BroadcastService.STOP)
@@ -56,6 +59,7 @@ internal class BroadcastNotification(
         val description = "${display.volumeLabel} ${display.volume} % · ${display.status}"
         val title = "Pluxy Onde · Audio en direct"
         session.setMetadata(MediaMetadata.Builder()
+            .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, cover)
             .putString(MediaMetadata.METADATA_KEY_TITLE, title)
             .putString(MediaMetadata.METADATA_KEY_ARTIST, description)
             .build())
@@ -70,6 +74,7 @@ internal class BroadcastNotification(
             .build())
         session.isActive = true
         return Notification.Builder(service, CHANNEL).setSmallIcon(R.drawable.notification_wave)
+            .setLargeIcon(cover)
             .setContentTitle(title).setContentText(description)
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)

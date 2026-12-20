@@ -1,4 +1,27 @@
-<resources><style name="OndeTheme" parent="Theme.AppCompat.NoActionBar">
-    <item name="colorAccent">#AAE8BE</item><item name="android:windowBackground">#0F1C19</item>
-    <item name="android:fontFamily">sans</item>
-</style></resources>
+<resources>
+    <style name="OndeTheme" parent="Theme.AppCompat.NoActionBar">
+        <item name="colorAccent">@color/onde_accent</item>
+        <item name="android:windowBackground">@color/onde_ground</item>
+        <item name="android:fontFamily">@font/dm_sans</item>
+        <item name="fontFamily">@font/dm_sans</item>
+        <item name="android:textColorPrimary">@color/onde_paper</item>
+        <item name="android:textColorSecondary">@color/onde_muted</item>
+        <item name="android:colorBackground">@color/onde_ground</item>
+        <item name="alertDialogTheme">@style/OndeDialog</item>
+    </style>
+    <style name="OndeDialog" parent="Theme.AppCompat.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_surface</item>
+        <item name="android:fontFamily">@font/dm_sans</item>
+        <item name="fontFamily">@font/dm_sans</item>
+        <item name="colorAccent">@color/onde_accent</item>
+        <item name="android:textColorPrimary">@color/onde_paper</item>
+        <item name="android:textColorSecondary">@color/onde_muted</item>
+        <item name="buttonBarButtonStyle">@style/OndeDialogAction</item>
+    </style>
+    <style name="OndeDialogAction" parent="Widget.AppCompat.Button.ButtonBar.AlertDialog">
+        <item name="textAllCaps">false</item>
+        <item name="android:textColor">@color/dialog_action</item>
+        <item name="android:letterSpacing">0</item>
+        <item name="android:textSize">15sp</item>
+    </style>
+</resources>

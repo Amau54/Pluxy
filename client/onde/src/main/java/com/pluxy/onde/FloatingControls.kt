@@ -6,13 +6,16 @@ import android.content.res.ColorStateList
 import android.graphics.PixelFormat
 import android.graphics.Point
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.provider.Settings
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.ScrollView
@@ -30,12 +33,13 @@ internal class FloatingControls(
         val available: Boolean = true, val change: (Int) -> Unit,
     )
 
-    private data class VolumeRow(val label: TextView, val bar: SeekBar)
+    private data class VolumeRow(val value: TextView, val bar: SeekBar)
     private var outputList: LinearLayout? = null
+    private var readOutputs: (() -> List<Output>)? = null
     private var outputs = emptyMap<String, Output>()
     private var displayed = emptyList<Pair<String, String>>()
     private val rows = linkedMapOf<String, VolumeRow>()
-    private val mint = 0xffb6f2cf.toInt()
+    private val ui by lazy { OndeStyle(context) }
     private val options = context.getSharedPreferences("onde_options", Context.MODE_PRIVATE)
     private var anchor: Point? = if (options.contains(POSITION_X) && options.contains(POSITION_Y))
         Point(options.getInt(POSITION_X, 0), options.getInt(POSITION_Y, 0)) else null
@@ -55,9 +59,13 @@ internal class FloatingControls(
             close()
             return
         }
+        readOutputs = { listOf(Output("general", "Volume général", ui.accent, percent, change = onVolume)) + sources() }
         if (root == null) attach()
-        val list = outputList ?: return
-        val available = listOf(Output("general", "Volume général", mint, percent, change = onVolume)) + sources()
+        outputList?.let(::refreshRows)
+    }
+
+    private fun refreshRows(list: LinearLayout) {
+        val available = readOutputs?.invoke() ?: return
         outputs = available.associateBy { it.id }
         val keys = available.map { it.id to it.name }
         if (keys != displayed) {
@@ -69,38 +77,70 @@ internal class FloatingControls(
         for (output in available) {
             val row = rows.getValue(output.id)
             row.bar.isEnabled = output.available
+            row.bar.alpha = if (output.available) 1f else .45f
             if (!row.bar.isPressed) {
                 row.bar.progress = output.percent
-                row.label.text = "${output.name} · ${output.percent} %"
+                row.value.text = if (output.available) "${output.percent} %" else "—"
             }
         }
     }
 
     private fun addVolumeRow(list: LinearLayout, output: Output): VolumeRow {
-        val label = TextView(context).apply {
-            setTextColor(output.tint)
-            setPadding(dp(12), dp(10), dp(12), 0)
+        val master = output.id == "general"
+        val member = output.id.startsWith("cast:")
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(if (member) 24 else 12), dp(10), dp(12), 0)
+            if (master) background = rounded(0xff1d312f.toInt(), 16)
         }
-        val bar = SeekBar(context).apply {
+        val header = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+        if (!master) {
+            val icon = when {
+                member -> View(context).apply { background = rounded(output.tint, 3) }
+                output.id == "cast" -> DeviceIcon(context, "Cast", output.tint)
+                output.id == "bluetooth" -> DeviceIcon(context, "Bluetooth", output.tint)
+                else -> DeviceIcon(context, "Ordinateur", output.tint)
+            }
+            val size = dp(if (member) 5 else 18)
+            header.addView(icon, LinearLayout.LayoutParams(size, size).apply { marginEnd = dp(8) })
+        }
+        header.addView(TextView(context).apply {
+            text = output.name
+            textSize = if (member) 13f else 14f
+            setTextColor(if (member) ui.muted else ui.paper)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            typeface = ui.medium
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        val value = TextView(context).apply {
+            setTextColor(output.tint)
+            setPadding(dp(8), 0, 0, 0)
+            textSize = 13f
+            typeface = ui.medium
+            fontFeatureSettings = "tnum"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        header.addView(value)
+        row.addView(header, -1, -2)
+        val bar = LevelSlider(context, output.tint).apply {
             max = 100
             keyProgressIncrement = 5
-            progressTintList = ColorStateList.valueOf(output.tint)
-            thumbTintList = progressTintList
-            contentDescription = "Volume · ${output.name}"
+            contentDescription = if (master) output.name else "Volume · ${output.name}"
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onStartTrackingTouch(bar: SeekBar) = Unit
                 override fun onStopTrackingTouch(bar: SeekBar) = Unit
-                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
                     if (fromUser) {
-                        label.text = "${output.name} · $value %"
-                        outputs[output.id]?.change?.invoke(value)
+                        value.text = "$progress %"
+                        outputs[output.id]?.change?.invoke(progress)
                     }
                 }
             })
         }
-        list.addView(label, -1, -2)
-        list.addView(bar, -1, dp(48))
-        return VolumeRow(label, bar)
+        row.addView(bar, -1, dp(48))
+        list.addView(row, -1, -2)
+        return VolumeRow(value, bar)
     }
 
     @Suppress("DEPRECATION")
@@ -189,42 +229,92 @@ internal class FloatingControls(
         outputList = null
         displayed = emptyList()
         rows.clear()
-        panel.setPadding(dp(6), dp(6), dp(6), dp(6))
-        panel.background = GradientDrawable().apply {
-            setColor(0xff192a24.toInt())
-            cornerRadius = dp(18).toFloat()
-            setStroke(dp(1), 0xff466657.toInt())
+        val padding = if (expanded) dp(10) else dp(3)
+        panel.setPadding(padding, if (expanded) dp(4) else padding, padding, padding)
+        panel.background = rounded(ui.panel, if (expanded) 24 else 30).apply {
+            setStroke(dp(1), if (expanded) 0xff39444a.toInt() else 0xff438b78.toInt())
         }
-        val toggle = button(if (expanded) "Réduire" else "♫") { render(panel, !expanded) }.apply {
-            contentDescription = if (expanded) "Réduire le menu flottant" else "Ouvrir les commandes Pluxy Onde"
+        val wave = ImageView(context).apply {
+            setImageResource(R.drawable.notification_wave)
+            setColorFilter(if (expanded) ui.accent else ui.ground)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        panel.addView(toggle, dp(if (expanded) 224 else 48), dp(48))
-        makeDraggable(toggle, panel)
-        if (!expanded) return
+        if (!expanded) {
+            wave.apply {
+                background = pressable(ui.accent, 26)
+                setPadding(dp(11), dp(11), dp(11), dp(11))
+                contentDescription = "Ouvrir les commandes Pluxy Onde"
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                isFocusable = true
+                setOnClickListener { render(panel, expanded = true) }
+            }
+            panel.addView(wave, dp(50), dp(50))
+            makeDraggable(wave, panel)
+            return
+        }
+        val header = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+            setPadding(dp(10), 0, dp(14), 0)
+            background = pressable(ui.panel, 18)
+            contentDescription = "Réduire le menu flottant"
+            isFocusable = true
+            setOnClickListener { render(panel, expanded = false) }
+            addView(wave, dp(22), dp(22))
+            addView(TextView(context).apply {
+                text = "Pluxy Onde"
+                textSize = 16f
+                typeface = ui.medium
+                setTextColor(ui.paper)
+                setPadding(dp(8), 0, dp(8), 0)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(View(context).apply { background = rounded(ui.muted, 2) }, dp(16), dp(2))
+        }
+        val contentWidth = minOf(dp(254), screenSize().x - dp(32))
+        panel.addView(header, contentWidth, -2)
+        makeDraggable(header, panel)
         val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         outputList = list
+        refreshRows(list)
         val scroll = object : ScrollView(context) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val maxHeight = minOf(dp(308), (screenSize().y - dp(172)).coerceAtLeast(dp(48)))
+                val maxHeight = minOf(dp(308), (screenSize().y - dp(148)).coerceAtLeast(dp(48)))
                 super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST))
             }
         }
         scroll.addView(list)
-        panel.addView(scroll, -1, -2)
-        panel.addView(button("Ouvrir la diffusion") {
+        panel.addView(scroll, contentWidth, -2)
+        val actions = LinearLayout(context)
+        actions.addView(button("Ouvrir", "Ouvrir la diffusion", ui.accent, ui.ground) {
             render(panel, expanded = false)
             context.startActivity(Intent(context, Studio::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
-        }, -1, dp(48))
-        panel.addView(button("Arrêter le direct", onStop), -1, dp(48))
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+        actions.addView(button("Arrêter", "Arrêter le direct", ui.stop, 0xff3a2526.toInt(), onStop),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        panel.addView(actions, LinearLayout.LayoutParams(contentWidth, -2).apply { topMargin = dp(8) })
     }
 
-    private fun button(title: String, click: () -> Unit) = Button(context).apply {
+    private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radius).toFloat()
+    }
+
+    private fun pressable(color: Int, radius: Int) =
+        RippleDrawable(ColorStateList.valueOf(0x28ffffff), rounded(color, radius), null)
+
+    private fun button(title: String, description: String, tint: Int, fill: Int, click: () -> Unit) = Button(context).apply {
         text = title
+        contentDescription = description
+        minimumHeight = dp(48)
+        textSize = 14f
+        typeface = ui.medium
         isAllCaps = false
-        setTextColor(mint)
-        setPadding(dp(4), 0, dp(4), 0)
-        backgroundTintList = ColorStateList.valueOf(0xff284238.toInt())
+        setTextColor(tint)
+        setPadding(dp(4), dp(6), dp(4), dp(6))
+        background = pressable(fill, 15)
+        stateListAnimator = null
         setOnClickListener { click() }
     }
 
@@ -234,14 +324,13 @@ internal class FloatingControls(
         root?.let(windows::removeViewImmediate)
         root = null
         outputList = null
+        readOutputs = null
+        outputs = emptyMap()
         displayed = emptyList()
         rows.clear()
     }
 
     companion object {
-        const val CAST_TINT = 0xffffc08b.toInt()
-        const val BLUETOOTH_TINT = 0xffd5c7f5.toInt()
-        const val PC_TINT = 0xffa9dceb.toInt()
         private const val POSITION_X = "floating_x"
         private const val POSITION_Y = "floating_y"
         private const val KEY = "floating_controls"

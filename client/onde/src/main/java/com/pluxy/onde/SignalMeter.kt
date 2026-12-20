@@ -2,51 +2,67 @@ package com.pluxy.onde
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.BitmapFactory
+import android.graphics.RectF
 import android.graphics.Paint
+import android.graphics.drawable.GradientDrawable
 import android.widget.FrameLayout
-import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.min
+import kotlin.math.sqrt
 
-internal class SignalMeter(context: Context, private val accent: Int) : FrameLayout(context) {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private var volume = 0f
+/** Draw the most recent audio peaks over the artwork while the direct is running. */
+internal class SignalMeter(context: Context) : FrameLayout(context) {
+    private val peaks = FloatArray(19)
+    private val density = resources.displayMetrics.density
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeCap = Paint.Cap.ROUND
+        strokeWidth = 2f * density
+        color = context.getColor(R.color.onde_accent)
+    }
+    private val landscape = BitmapFactory.decodeResource(resources, R.drawable.lake)
+    private val placement = RectF()
+    private val shade = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+        if (resources.configuration.fontScale >= 1.5f)
+            intArrayOf(0xac041314.toInt(), 0x95041314.toInt(), 0x45041314)
+        else intArrayOf(0x9e041314.toInt(), 0x38041314, 0x00041314))
+    private var listening = false
 
-    fun sample(active: Boolean, peak: Float) {
-        val next = if (active) max(peak, volume * .78f) else 0f
-        if (abs(next - volume) > .001f) {
-            volume = next
-            invalidate()
-        }
+    init {
+        setWillNotDraw(false)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val scale = maxOf(w.toFloat() / landscape.width, h.toFloat() / landscape.height)
+        val left = (w - landscape.width * scale) * .68f
+        val top = (h - landscape.height * scale) / 2f
+        placement.set(left, top, left + landscape.width * scale, top + landscape.height * scale)
+        shade.setBounds(0, 0, w, h)
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val x = width * .89f
-        val y = height * .49f
-        val radius = min(width * .34f, height * .78f)
-        canvas.save()
-        canvas.clipRect(width * .55f, 0f, width.toFloat(), height.toFloat())
-        paint.style = Paint.Style.FILL
-        paint.color = 0xff739a79.toInt()
-        canvas.drawCircle(x, y, radius, paint)
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = resources.displayMetrics.density
-        for (ring in 6..28) {
-            paint.color = if (ring % 4 == 0) 0xff537a61.toInt() else 0xff8fab8c.toInt()
-            canvas.drawCircle(x, y, radius * ring / 29f, paint)
+        canvas.drawBitmap(landscape, null, placement, null)
+        shade.draw(canvas)
+    }
+
+    fun sample(active: Boolean, peak: Float) {
+        if (!active && !listening) return
+        listening = active
+        if (active) {
+            peaks.copyInto(peaks, 0, 1)
+            peaks[peaks.lastIndex] = sqrt(peak.coerceIn(0f, 1f))
+        } else peaks.fill(0f)
+        invalidate()
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        super.dispatchDraw(canvas)
+        if (!listening || width < 285 * density) return
+        val center = 32 * density
+        for (index in peaks.indices) {
+            val x = width - (21 + (peaks.lastIndex - index) * 4) * density
+            val h = (.7f + peaks[index] * 11) * density
+            canvas.drawLine(x, center - h, x, center + h, paint)
         }
-        paint.style = Paint.Style.FILL
-        paint.color = 0xff214d3b.toInt()
-        canvas.drawCircle(x, y, radius * .39f, paint)
-        paint.color = accent
-        paint.strokeCap = Paint.Cap.ROUND
-        paint.strokeWidth = radius * .035f
-        for (bar in -3..3) {
-            val half = radius * (.05f + (3 - abs(bar)) * .027f) * (1 + volume * 1.8f)
-            val barX = x + bar * radius * .068f
-            canvas.drawLine(barX, y - half, barX, y + half, paint)
-        }
-        canvas.restore()
     }
 }
